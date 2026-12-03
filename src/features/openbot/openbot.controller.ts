@@ -16,7 +16,7 @@ import {
     ValidationPipe
 } from '@nestjs/common';
 import { OpenBotService } from './openbot.service';
-import { OpenBotDto } from 'src/dto/openbot.dto';
+import { OpenBotDto, UpdateOpenBotDto } from 'src/dto/openbot.dto';
 import { PaginatedTransform } from 'src/dto/page.dto';
 import { JwtAuthGuard } from 'src/guards/jwt-auth.guard';
 
@@ -61,7 +61,7 @@ export class OpenBotController {
      * Updates an existing bot by ID.
      */
     @Put(':id')
-    async update(@Param('id') id: string, @Body() openBotDto: Partial<OpenBotDto>): Promise<OpenBotDto> {
+    async update(@Param('id') id: string, @Body() openBotDto: UpdateOpenBotDto): Promise<OpenBotDto> {
         return this.openBotService.update(id, openBotDto);
     }
 

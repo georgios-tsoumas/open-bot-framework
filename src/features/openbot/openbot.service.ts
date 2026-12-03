@@ -1,5 +1,5 @@
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
-import { HttpException, HttpStatus, Inject, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, HttpException, HttpStatus, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { OpenBotDto } from 'src/dto/openbot.dto';
 import { PaginatedTransform } from 'src/dto/page.dto';
@@ -86,6 +86,8 @@ export class OpenBotService {
         const openBot = new OpenBot();
         openBot.handle = openBotDto.handle;
         openBot.endpoint = openBotDto.endpoint;
+        openBot.useDummyEndpoint = openBotDto.useDummyEndpoint ?? false;
+        this.validateEndpoint(openBot);
         openBot.schemaVersion = 'V1.3';
         try {
             return (await this.openBotRepository.save(openBot)).toDto();
@@ -110,8 +112,18 @@ export class OpenBotService {
     async update(id: string, openBotDto: Partial<OpenBotDto>): Promise<OpenBotDto> {
         const openBot = await this.findById(id);
         openBot.endpoint = openBotDto.endpoint ?? openBot.endpoint;
+        openBot.useDummyEndpoint = openBotDto.useDummyEndpoint ?? openBot.useDummyEndpoint ?? false;
+        this.validateEndpoint(openBot);
         openBot.schemaVersion = openBotDto.schemaVersion ?? openBot.schemaVersion;
-        return (await this.openBotRepository.save(openBot)).toDto();
+        const saved = await this.openBotRepository.save(openBot);
+        await this.cacheManager.del(saved.handle);
+        return saved.toDto();
+    }
+
+    private validateEndpoint(bot: OpenBot): void {
+        if (!bot.useDummyEndpoint && !bot.endpoint?.trim()) {
+            throw new BadRequestException('Endpoint is required when the testing-only void endpoint is disabled');
+        }
     }
 
     /**

@@ -28,6 +28,7 @@ import { DirectlineConversationService } from './directline-conversation.service
 import { DirectlineController } from './directline.controller';
 import { DirectLineGateway } from './directline.gateway';
 import { DirectlineTokenService } from './dirtectline-token.service';
+import { DummyResponseService } from '../dummy-response/dummy-response.service';
 
 // Opt in with a local development Redis. Only this run's uniquely prefixed keys are removed.
 const redisUri = process.env.OBF_TEST_REDIS_URI;
@@ -131,6 +132,7 @@ integration('DirectLine across two HTTP/WebSocket replicas and real Redis', () =
                 controllers: [DirectlineController, DirectlineAltController],
                 providers: [
                     DirectlineConversationService,
+                    DummyResponseService,
                     DirectlineTokenService,
                     DirectLineGateway,
                     ActivityStoreService,
@@ -144,7 +146,15 @@ integration('DirectLine across two HTTP/WebSocket replicas and real Redis', () =
                     { provide: REDIS_CLIENT, useValue: redis },
                     { provide: REDIS_SUBSCRIBER, useValue: subscriber },
                     { provide: 'ATOMIC_OPERATIONS_PROVIDER', useValue: new RedisAtomicOperationsManager(redis) },
-                    { provide: OpenBotService, useValue: { findByHandleCached: () => ({ endpoint: botUrl }) } },
+                    {
+                        provide: OpenBotService,
+                        useValue: {
+                            findByHandleCached: (handle: string) => ({
+                                endpoint: botUrl,
+                                useDummyEndpoint: handle === 'dummy-bot'
+                            })
+                        }
+                    },
                     {
                         provide: OpenBotSecretService,
                         useValue: { findValidByIdCached: () => ({ id: 'test-bot-credential' }) }
@@ -190,6 +200,37 @@ integration('DirectLine across two HTTP/WebSocket replicas and real Redis', () =
         }
         await Promise.all(clients.map(client => client.quit()));
     }, 15000);
+
+    it('delivers dummy replies across replicas and replays them after reconnecting', async () => {
+        const conv = `${prefix}-dummy`;
+        const token = apps[0]
+            .get(DirectlineTokenService)
+            .createToken({ bot: 'dummy-bot', site: 'test-site', conv }, 300);
+        const live = await stream(0, conv, token);
+        const response = await request(1, `/v3/directline/conversations/${conv}/activities`, token, {
+            type: 'message',
+            text: 'hello',
+            from: { id: 'test-user' }
+        });
+        expect(response.status).toBe(200);
+        const posted = (await response.json()) as { id: string };
+        await live.waitFor(frames => frames.flatMap(frame => frame.activities).length === 2);
+        const activities = live.activities();
+        expect(activities[0].id).toBe(posted.id);
+        expect(activities[1]).toMatchObject({
+            type: 'message',
+            replyToId: posted.id,
+            from: { id: 'dummy-bot@test-site', role: 'bot' },
+            recipient: { id: 'test-user' },
+            channelData: { obfTestOnly: true, dummyResponse: true }
+        });
+        expect(activities[1].id).not.toBe(posted.id);
+        await close(live.ws);
+        const replay = await stream(1, conv, token);
+        await replay.waitFor(frames => frames.flatMap(frame => frame.activities).length === 2);
+        expect(replay.activities()).toEqual(activities);
+        await close(replay.ws);
+    });
 
     it('replays a lower-ID user echo exactly once after disconnecting during the bot turn', async () => {
         const conv = `${prefix}-late-echo`;

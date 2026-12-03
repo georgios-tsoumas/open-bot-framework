@@ -37,13 +37,13 @@ export const BotsListPage: React.FC = () => {
 
   const openEdit = (bot: OpenBot) => {
     setEditing(bot);
-    setForm({ handle: bot.handle, endpoint: bot.endpoint, schemaVersion: bot.schemaVersion });
+    setForm({ handle: bot.handle, endpoint: bot.endpoint, useDummyEndpoint: bot.useDummyEndpoint ?? false, schemaVersion: bot.schemaVersion });
     setError(null);
   };
 
   const submit = async () => {
-    if (!form.handle || !form.endpoint) {
-      setError('Handle and endpoint are required');
+    if (!form.handle || (!form.useDummyEndpoint && !form.endpoint.trim())) {
+      setError('Handle and an endpoint are required unless the testing-only void endpoint is enabled');
       return;
     }
     setBusy(true);
@@ -127,6 +127,9 @@ export const BotsListPage: React.FC = () => {
                   <div className="min-w-0">
                     <h3 className="font-medium text-content truncate">{bot.handle}</h3>
                     <p className="text-xs text-content-muted truncate">{bot.endpoint}</p>
+                    {bot.useDummyEndpoint && (
+                      <p className="text-xs font-semibold text-amber-700 dark:text-amber-300">Void endpoint — testing only</p>
+                    )}
                   </div>
                 </div>
                 <div className="flex items-center gap-4 shrink-0">

@@ -22,6 +22,9 @@ export class OpenBot {
     @Column()
     endpoint: string;
 
+    @Column({ default: false })
+    useDummyEndpoint: boolean;
+
     @Column({ default: 'v1.3' })
     schemaVersion: string;
 
@@ -36,6 +39,7 @@ export class OpenBot {
             id: this.id,
             handle: this.handle,
             endpoint: this.endpoint,
+            useDummyEndpoint: this.useDummyEndpoint,
             schemaVersion: this.schemaVersion,
             createdAt: this.createdAt,
             updatedAt: this.updatedAt
