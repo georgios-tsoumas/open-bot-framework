@@ -13,6 +13,7 @@ import { AtomicOperationsService } from '../atomicity/atomic-operations.service'
 import { ConversationPublisher } from './conversation-publisher.service';
 import { DirectlineTokenService } from './dirtectline-token.service';
 import { DirectlineConversationService } from './directline-conversation.service';
+import { DummyResponseService, DUMMY_RESPONSE_TEXT } from '../dummy-response/dummy-response.service';
 
 describe('DirectlineConversationService', () => {
     const jwtService = new JwtService({ secret: 'test-secret' });
@@ -42,7 +43,8 @@ describe('DirectlineConversationService', () => {
         publisher as unknown as ConversationPublisher,
         tokenService,
         {} as StorageService,
-        atomic as unknown as AtomicOperationsService
+        atomic as unknown as AtomicOperationsService,
+        new DummyResponseService()
     );
     const payload = { bot: 'bot', site: 'site1', conv: 'conv1' };
     const validToken = `Bearer ${tokenService.createToken(payload, 60)}`;
@@ -73,6 +75,43 @@ describe('DirectlineConversationService', () => {
                 id: 'conv1|0000001'
             });
             expect(http.post).toHaveBeenCalledWith('http://bot', expect.anything(), expect.anything());
+        });
+
+        it('publishes a distinct, correlated dummy reply without calling the saved endpoint', async () => {
+            openBotService.findByHandleCached.mockResolvedValueOnce({ endpoint: 'http://bot', useDummyEndpoint: true });
+            atomic.incr.mockResolvedValueOnce(1).mockResolvedValueOnce(2);
+            const input = { ...activity(), from: { id: 'user1' }, channelId: 'webchat' } as Activity;
+            await expect(service.userReplyToConversation('conv1', input, validToken)).resolves.toEqual({
+                id: 'conv1|0000001'
+            });
+            expect(http.post).not.toHaveBeenCalled();
+            expect(publisher.publish).toHaveBeenNthCalledWith(
+                1,
+                'conv1',
+                expect.objectContaining({ id: 'conv1|0000001' }),
+                1
+            );
+            expect(publisher.publish).toHaveBeenNthCalledWith(
+                2,
+                'conv1',
+                expect.objectContaining({
+                    id: 'conv1|0000002',
+                    replyToId: 'conv1|0000001',
+                    text: DUMMY_RESPONSE_TEXT,
+                    from: { id: 'bot@site1', name: 'bot', role: 'bot' },
+                    recipient: { id: 'user1' },
+                    channelData: { obfTestOnly: true, dummyResponse: true }
+                }),
+                2
+            );
+        });
+
+        it('does not turn typing or lifecycle events into dummy messages', async () => {
+            openBotService.findByHandleCached.mockResolvedValueOnce({ endpoint: 'http://bot', useDummyEndpoint: true });
+            await service.userReplyToConversation('conv1', { type: 'typing' } as Activity, validToken);
+            expect(http.post).not.toHaveBeenCalled();
+            expect(publisher.publish).toHaveBeenCalledTimes(1);
+            expect(atomic.incr).not.toHaveBeenCalled();
         });
 
         it('publishes the echo with its seq after the bot accepted it', async () => {

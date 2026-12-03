@@ -2,6 +2,7 @@ export interface OpenBot {
   id: string;
   handle: string;
   endpoint: string;
+  useDummyEndpoint?: boolean;
   schemaVersion: string;
   createdAt: Date;
   updatedAt: Date;

@@ -15,9 +15,18 @@ import { AtomicOperationsService } from '../atomicity/atomic-operations.service'
 import { HealthModule } from '../health/health.module';
 import { ActivityStoreService } from './activity-store.service';
 import { ConversationPublisher } from './conversation-publisher.service';
+import { DummyResponseModule } from '../dummy-response/dummy-response.module';
 
 @Module({
-    imports: [WebChatModule, AuthorizationModule, HttpModule, StorageModule, AtomicOperationsModule, HealthModule],
+    imports: [
+        WebChatModule,
+        AuthorizationModule,
+        HttpModule,
+        StorageModule,
+        AtomicOperationsModule,
+        HealthModule,
+        DummyResponseModule
+    ],
     providers: [
         DirectlineConversationService,
         WebChatService,

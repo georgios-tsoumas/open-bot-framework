@@ -1,4 +1,4 @@
-import { IsString, IsNotEmpty, ValidateBy } from 'class-validator';
+import { IsString, IsNotEmpty, IsBoolean, ValidateIf, ValidateBy } from 'class-validator';
 
 export class OpenBotDto {
     id?: string;
@@ -11,11 +11,36 @@ export class OpenBotDto {
     })
     handle: string;
     @IsString()
-    @IsNotEmpty()
+    @ValidateBy({
+        name: 'HasEndpointUnlessDummy',
+        validator: {
+            validate: (v, args) =>
+                typeof v === 'string' &&
+                ((args?.object as OpenBotDto).useDummyEndpoint === true || v.trim().length > 0),
+            defaultMessage: () => 'Endpoint is required unless the testing-only void endpoint is enabled'
+        }
+    })
     endpoint: string;
+    @ValidateIf((_object, value) => value !== undefined)
+    @IsBoolean()
+    useDummyEndpoint?: boolean;
     schemaVersion: string;
     createdAt?: Date;
     updatedAt?: Date;
+}
+
+export class UpdateOpenBotDto {
+    @ValidateIf((_object, value) => value !== undefined)
+    @IsString()
+    endpoint?: string;
+
+    @ValidateIf((_object, value) => value !== undefined)
+    @IsString()
+    schemaVersion?: string;
+
+    @ValidateIf((_object, value) => value !== undefined)
+    @IsBoolean()
+    useDummyEndpoint?: boolean;
 }
 
 export class OpenBotSecretDto {

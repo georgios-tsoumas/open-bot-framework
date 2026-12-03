@@ -14,6 +14,7 @@ import { DirectlineTokenService } from './dirtectline-token.service';
 import { StorageService } from '../storage/storage.service';
 import { UploadDto } from 'src/dto/upload.dto';
 import { AtomicOperationsService } from '../atomicity/atomic-operations.service';
+import { DummyResponseService } from '../dummy-response/dummy-response.service';
 
 @Injectable()
 export class DirectlineConversationService {
@@ -30,7 +31,8 @@ export class DirectlineConversationService {
         private readonly publisher: ConversationPublisher,
         private readonly directLineTokenService: DirectlineTokenService,
         private readonly storageService: StorageService,
-        private readonly atomicOperationService: AtomicOperationsService
+        private readonly atomicOperationService: AtomicOperationsService,
+        private readonly dummyResponseService: DummyResponseService
     ) {
         this.expires = Number(this.configService.get<number | string>('JWT_EXPIRATION_SECONDS')) || 3600;
         // Populate host from env/config
@@ -152,6 +154,16 @@ export class DirectlineConversationService {
 
         // Get bot for event endpoint
         const targetBot = await this.openBotService.findByHandleCached(validPayload.bot);
+
+        if (targetBot.useDummyEndpoint === true) {
+            await this.publisher.publish(conversationId, newActivity, seq);
+            const reply = this.dummyResponseService.createReply(newActivity);
+            if (reply) {
+                const created = await this.createActivity(conversationId, reply);
+                await this.publisher.publish(conversationId, created.activity, created.seq);
+            }
+            return { id: newActivity.id };
+        }
 
         // Push payload to event endpoint (needs queue)
         try {

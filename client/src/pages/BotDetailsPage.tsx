@@ -33,14 +33,14 @@ export const BotDetailsPage: React.FC = () => {
 
   const openEdit = () => {
     if (!bot) return;
-    setForm({ handle: bot.handle, endpoint: bot.endpoint, schemaVersion: bot.schemaVersion });
+    setForm({ handle: bot.handle, endpoint: bot.endpoint, useDummyEndpoint: bot.useDummyEndpoint ?? false, schemaVersion: bot.schemaVersion });
     setError(null);
     setEditOpen(true);
   };
 
   const submit = async () => {
-    if (!form.handle || !form.endpoint) {
-      setError('Handle and endpoint are required');
+    if (!form.handle || (!form.useDummyEndpoint && !form.endpoint.trim())) {
+      setError('Handle and an endpoint are required unless the testing-only void endpoint is enabled');
       return;
     }
     setBusy(true);
@@ -76,6 +76,9 @@ export const BotDetailsPage: React.FC = () => {
           </button>
           <h1 className="text-2xl font-semibold text-content">{bot.handle}</h1>
           <p className="text-sm text-content-muted mt-1 font-mono truncate">{bot.endpoint}</p>
+          {bot.useDummyEndpoint && (
+            <p className="mt-2 text-sm font-semibold text-amber-700 dark:text-amber-300">Void endpoint active — dummy responses for testing only</p>
+          )}
         </div>
         <Button onClick={openEdit} variant="secondary">
           <Edit2 className="h-4 w-4" />
@@ -90,7 +93,7 @@ export const BotDetailsPage: React.FC = () => {
         <div className="grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-4 text-sm">
           <Field label="Handle" value={bot.handle} mono />
           <Field label="Schema version" value={bot.schemaVersion} />
-          <Field label="Endpoint" value={bot.endpoint} mono />
+          <Field label={bot.useDummyEndpoint ? 'Saved endpoint (inactive)' : 'Endpoint'} value={bot.endpoint || 'Not set'} mono />
           <Field label="Created" value={new Date(bot.createdAt).toLocaleString()} />
           <Field label="Updated" value={new Date(bot.updatedAt).toLocaleString()} />
         </div>
