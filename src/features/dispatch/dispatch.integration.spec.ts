@@ -13,13 +13,14 @@ import { Admin, Kafka, logLevel } from 'kafkajs';
 const integration = process.env.OBF_TEST_REDIS_URI && process.env.OBF_TEST_KAFKA_BROKERS ? describe : describe.skip;
 jest.setTimeout(30000);
 integration('v2 Kafka dispatch with real Redis receipts', () => {
-    let redis: Redis, dispatch: DispatchService, bot: Server, endpoint: string;
+    let redis: Redis, subscriber: Redis, dispatch: DispatchService, bot: Server, endpoint: string;
     let workers: DispatchWorkerService[];
     let received: string[];
     let ackDelay: number, botStatus: number;
     let reset: boolean;
     let active: number, peakActive: number;
     let delays: Map<string, number>;
+    let arrivals: number[], retryAfter: string | undefined;
     let prefix: string;
     let admin: Admin, topic: string;
     const wait = async (predicate: () => Promise<boolean> | boolean) => {
@@ -46,6 +47,8 @@ integration('v2 Kafka dispatch with real Redis receipts', () => {
     beforeEach(async () => {
         prefix = `obf-dispatch-test-${randomUUID()}`;
         received = [];
+        arrivals = [];
+        retryAfter = undefined;
         ackDelay = 20;
         botStatus = 200;
         reset = false;
@@ -54,6 +57,7 @@ integration('v2 Kafka dispatch with real Redis receipts', () => {
         delays = new Map();
         workers = [];
         redis = new Redis(process.env.OBF_TEST_REDIS_URI!);
+        subscriber = redis.duplicate();
         await redis.ping();
         bot = createServer((req, res) => {
             let body = '';
@@ -63,13 +67,21 @@ integration('v2 Kafka dispatch with real Redis receipts', () => {
             req.on('end', () => {
                 const id = (JSON.parse(body) as Activity).id!;
                 received.push(id);
+                arrivals.push(Date.now());
                 active++;
                 peakActive = Math.max(peakActive, active);
                 res.once('close', () => {
                     active--;
                 });
                 if (reset) res.destroy();
-                else setTimeout(() => res.writeHead(botStatus).end('{}'), delays.get(id) ?? ackDelay);
+                else
+                    setTimeout(
+                        () => {
+                            if (retryAfter) res.setHeader('Retry-After', retryAfter);
+                            res.writeHead(botStatus).end('{}');
+                        },
+                        delays.get(id) ?? ackDelay
+                    );
             });
         });
         await new Promise<void>(resolve => bot.listen(0, '127.0.0.1', resolve));
@@ -91,18 +103,25 @@ integration('v2 Kafka dispatch with real Redis receipts', () => {
                 KAFKA_DISPATCH_PARTITIONS: '1',
                 KAFKA_SECURITY_PROTOCOL: 'PLAINTEXT',
                 DISPATCH_CONCURRENCY: '4',
+                BOT_DISPATCH_RATE_PER_SECOND: '0',
+                BOT_DISPATCH_BURST: '1',
+                BOT_DISPATCH_BACKOFF_MS: '1000',
+                DISPATCH_ACK_POLL_MS: '100',
                 KAFKA_FETCH_WAIT_MS: '100',
                 DISPATCH_MAX_PENDING: '4',
                 DISPATCH_MAX_AGE_MS: '30000',
                 BOT_HTTP_TIMEOUT_MS: '1000',
                 DISPATCH_SEND_TIMEOUT_MS: '10000'
-            })
+            }),
+            undefined,
+            subscriber
         );
         await dispatch.onModuleInit();
     });
     afterEach(async () => {
         await Promise.all(workers.map(worker => worker.onModuleDestroy()));
         await dispatch.onModuleDestroy();
+        await subscriber.quit();
         await admin.deleteTopics({ topics: [topic] });
         await admin.disconnect();
         let cursor = '0';
@@ -167,6 +186,67 @@ integration('v2 Kafka dispatch with real Redis receipts', () => {
         expect(Date.now() - started).toBeGreaterThanOrEqual(250);
         expect(receipt).toEqual({ id: item.activity.id });
         expect(received).toEqual([item.activity.id]);
+    });
+
+    it('notification wakes the durable receipt read before a long fallback poll', async () => {
+        ackDelay = 50;
+        dispatch.config.set('DISPATCH_ACK_POLL_MS', '5000');
+        await startWorker();
+        const started = Date.now();
+        expect(await dispatch.sendAndWait(data('1'))).toEqual({ id: data('1').activity.id });
+        expect(Date.now() - started).toBeLessThan(1500);
+    });
+
+    it('does not trust a notification without a terminal receipt; polling covers missed completion events', async () => {
+        ackDelay = 300;
+        dispatch.config.set('DISPATCH_ACK_POLL_MS', '50');
+        await startWorker();
+        const item = data('1');
+        let settled = false;
+        const pending = dispatch.sendAndWait(item).then(value => {
+            settled = true;
+            return value;
+        });
+        await wait(() => received.length === 1);
+        await redis.publish(dispatch.completionChannel(), item.activity.id!);
+        await new Promise(resolve => setTimeout(resolve, 50));
+        expect(settled).toBe(false);
+        await subscriber.unsubscribe(dispatch.completionChannel());
+        expect(await pending).toEqual({ id: item.activity.id });
+    });
+
+    it('paces fast-ACK traffic across conversations instead of recycling slots without a rate bound', async () => {
+        ackDelay = 0;
+        dispatch.config.set('BOT_DISPATCH_RATE_PER_SECOND', '5');
+        dispatch.config.set('BOT_DISPATCH_BURST', '1');
+        await startWorker();
+        await Promise.all(Array.from({ length: 4 }, (_, i) => dispatch.sendAndWait(data('1', `paced-${i}`))));
+        expect(received).toHaveLength(4);
+        expect(arrivals[3] - arrivals[0]).toBeGreaterThanOrEqual(570);
+        expect(arrivals.slice(1).every((time, i) => time - arrivals[i] >= 175)).toBe(true);
+    });
+
+    it('expires a rate-waiting request without sending it after its original deadline', async () => {
+        dispatch.config.set('BOT_DISPATCH_RATE_PER_SECOND', '1');
+        await startWorker();
+        await dispatch.sendAndWait(data('1', 'first'));
+        dispatch.config.set('DISPATCH_SEND_TIMEOUT_MS', '100');
+        await expect(dispatch.sendAndWait(data('1', 'expired'))).rejects.toMatchObject({ status: 502 });
+        await wait(async () => (await redis.zcard(dispatch.admissionKey())) === 0);
+        expect(received).toHaveLength(1);
+    });
+
+    it('honors Retry-After for later sends without resending the rejected activity', async () => {
+        botStatus = 429;
+        retryAfter = '1';
+        await startWorker();
+        await expect(dispatch.sendAndWait(data('1', 'overloaded'))).rejects.toMatchObject({ status: 502 });
+        botStatus = 200;
+        retryAfter = undefined;
+        const recovery = data('1', 'recovery');
+        expect(await dispatch.sendAndWait(recovery)).toEqual({ id: recovery.activity.id });
+        expect(received).toHaveLength(2);
+        expect(arrivals[1] - arrivals[0]).toBeGreaterThanOrEqual(1000);
     });
 
     it.each([400, 401, 429, 500, 503])('maps bot HTTP %i to Direct Line BotError', async status => {

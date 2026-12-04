@@ -8,6 +8,7 @@ import { positiveInteger } from '../directline/socket-limits';
 import { conversationChannel } from '../directline/conversation-stream.types';
 import { ConversationScheduler } from './conversation-scheduler';
 import { DispatchHealthService } from './dispatch-health.service';
+import { EndpointDispatchLimiter } from './endpoint-dispatch-limiter';
 
 interface PartitionProgress {
     entries: Array<{ offset: string; done: boolean }>;
@@ -25,12 +26,16 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
     private commitRetry?: NodeJS.Timeout;
     private consumerFailure?: Error;
     private activeBotRequests = 0;
+    private readonly limiter: EndpointDispatchLimiter;
+    private rateLimitedTasks = 0;
+    private overloadResponses = 0;
 
     constructor(
         private readonly dispatch: DispatchService,
         private readonly store: ActivityStoreService,
         @Optional() private readonly health?: DispatchHealthService
     ) {
+        this.limiter = new EndpointDispatchLimiter(dispatch.redis, dispatch.config, dispatch.prefix);
         const concurrency = positiveInteger(dispatch.config, 'DISPATCH_CONCURRENCY', 256);
         this.scheduler = new ConversationScheduler(
             concurrency,
@@ -39,7 +44,11 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
         if (this.health)
             this.health.workerLoad = () => ({
                 ...this.scheduler.snapshot(),
-                activeBotRequests: this.activeBotRequests
+                activeBotRequests: this.activeBotRequests,
+                rateLimitedTasks: this.rateLimitedTasks,
+                endpointRatePerSecond: this.limiter.rate,
+                endpointBurst: this.limiter.burst,
+                overloadResponses: this.overloadResponses
             });
         this.consumer = dispatch.kafka.consumer({
             groupId: dispatch.groupId,
@@ -216,6 +225,22 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                 await this.finish(record, 'uncertain');
                 return true;
             }
+            // Hold the conversation owner while waiting, but do not claim an external side effect.
+            // Shutdown/rebalance and the original request deadline still bound admission.
+            let waiting = false;
+            try {
+                while (valid() && Date.now() < deadline) {
+                    const delay = await this.limiter.acquire(data.endpoint);
+                    if (delay === 0) break;
+                    if (!waiting) {
+                        waiting = true;
+                        this.rateLimitedTasks++;
+                    }
+                    await sleep(Math.max(1, Math.min(delay, 250, deadline - Date.now())));
+                }
+            } finally {
+                if (waiting) this.rateLimitedTasks--;
+            }
             if (!valid()) return false;
             if (Date.now() >= deadline) {
                 await this.finish(record, 'expired');
@@ -246,7 +271,17 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                 });
                 outcome = 'acknowledged';
             } catch (error) {
-                if (axios.isAxiosError(error) && error.response?.status) outcome = 'rejected';
+                if (axios.isAxiosError(error) && error.response?.status) {
+                    outcome = 'rejected';
+                    if (
+                        await this.limiter.feedback(
+                            data.endpoint,
+                            error.response.status,
+                            error.response.headers['retry-after']
+                        )
+                    )
+                        this.overloadResponses++;
+                }
             } finally {
                 this.activeBotRequests--;
             }
@@ -281,7 +316,8 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
             `local attempt = redis.call('GET',KEYS[1]); local state = ARGV[1];
              if attempt == 'acknowledged' or attempt == 'rejected' then state = attempt end
              redis.call('SET',KEYS[2],cjson.encode({state=state,updatedAt=tonumber(ARGV[2])}),'EX',ARGV[3]);
-             redis.call('ZREM',KEYS[3],ARGV[4]); return 1`,
+             redis.call('ZREM',KEYS[3],ARGV[4]);
+             redis.call('PUBLISH',ARGV[6],ARGV[5]); return 1`,
             3,
             this.dispatch.attemptKey(record.jobId),
             this.dispatch.statusKey(record.data.activity.id!),
@@ -289,7 +325,9 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
             state,
             Date.now(),
             this.dispatch.retentionSeconds,
-            record.jobId
+            record.jobId,
+            record.data.activity.id!,
+            this.dispatch.completionChannel()
         );
     }
 

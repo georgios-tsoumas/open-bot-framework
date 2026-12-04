@@ -18,6 +18,10 @@ type PeerLoad = {
         concurrency: number;
         bufferCapacity: number;
         oldestScheduledAgeMs: number;
+        rateLimitedTasks?: number;
+        endpointRatePerSecond?: number;
+        endpointBurst?: number;
+        overloadResponses?: number;
     };
 };
 const ratio = (value: number, capacity: number | null) => (capacity ? value / capacity : 0);
@@ -184,6 +188,28 @@ export class StackHealthService {
             snapshot.roles.worker?.worker?.queuedTasks,
             'Scheduled tasks waiting for a worker slot on this pod.'
         );
+        gauge(
+            'obf_worker_rate_limited_tasks',
+            snapshot.roles.worker?.worker?.rateLimitedTasks,
+            'Local tasks waiting for the shared endpoint rate budget or overload cooldown.'
+        );
+        gauge(
+            'obf_bot_endpoint_rate_per_second',
+            snapshot.roles.worker?.worker?.endpointRatePerSecond,
+            'Configured shared rate per endpoint, not per pod. Zero disables the rate cap.'
+        );
+        gauge(
+            'obf_bot_endpoint_burst',
+            snapshot.roles.worker?.worker?.endpointBurst,
+            'Configured shared token-bucket capacity per endpoint, not per pod.'
+        );
+        const overloads = snapshot.roles.worker?.worker?.overloadResponses;
+        if (typeof overloads === 'number' && Number.isFinite(overloads))
+            lines.push(
+                '# HELP obf_bot_overload_responses_total Bot 429/503 responses observed by this worker.',
+                '# TYPE obf_bot_overload_responses_total counter',
+                `obf_bot_overload_responses_total ${overloads}`
+            );
         gauge(
             'obf_dispatch_pending_global',
             snapshot.global.dispatch?.pending,
