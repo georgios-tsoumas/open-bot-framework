@@ -14,23 +14,25 @@ describe('S3-compatible storage uploads', () => {
     beforeEach(async () => {
         received = [];
         rejectUpload = false;
-        server = createServer(async (req, res) => {
+        server = createServer((req, res) => {
             const chunks: Buffer[] = [];
-            for await (const chunk of req) chunks.push(Buffer.from(chunk));
-            received.push({
-                method: req.method,
-                url: req.url,
-                authorization: req.headers.authorization,
-                contentType: req.headers['content-type'],
-                body: Buffer.concat(chunks)
+            req.on('data', (chunk: Buffer) => chunks.push(chunk));
+            req.once('end', () => {
+                received.push({
+                    method: req.method,
+                    url: req.url,
+                    authorization: req.headers.authorization,
+                    contentType: req.headers['content-type'],
+                    body: Buffer.concat(chunks)
+                });
+                if (rejectUpload) {
+                    res.writeHead(403, { 'Content-Type': 'application/xml' });
+                    res.end('<Error><Code>AccessDenied</Code><Message>Denied by test storage</Message></Error>');
+                } else {
+                    res.writeHead(200, { ETag: '"test-etag"' });
+                    res.end();
+                }
             });
-            if (rejectUpload) {
-                res.writeHead(403, { 'Content-Type': 'application/xml' });
-                res.end('<Error><Code>AccessDenied</Code><Message>Denied by test storage</Message></Error>');
-            } else {
-                res.writeHead(200, { ETag: '"test-etag"' });
-                res.end();
-            }
         });
         await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
         endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
