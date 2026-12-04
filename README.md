@@ -23,7 +23,7 @@
 
 ## Description
 
-OBF 2.0 runs the HTTP API, Kafka bot workers and WebSocket gateways as separate Nest processes. Workers preserve conversation FIFO order while processing independent conversations concurrently. User activity POSTs wait for the bot acknowledgement and return the Direct Line `{id}` response; bot delivery failures return `502 BotError`. See [the Kafka v2 guide](docs/obf-v2-kafka.md) for configuration, ordering, failure handling and `npm run start:local`. Starting only the API does not start the worker or socket gateway.
+OBF 2.0 runs the HTTP API, Kafka bot workers and WebSocket gateways as separate Nest processes. Workers preserve conversation FIFO order while processing independent conversations concurrently. User activity POSTs wait for the bot acknowledgement and return the Direct Line `{id}` response; bot delivery failures return `502 BotError`. See [the Kafka v2 guide](docs/obf-v2-kafka.md) for configuration, ordering, failure handling and `npm run start:local`. Starting only the API does not start the worker or socket gateway. See [the environment example](.env.example) and [production configuration and upgrade notes](docs/obf-v2-production.md) before deploying v2.
 
 [Nest](https://github.com/nestjs/nest) framework TypeScript starter repository.
 

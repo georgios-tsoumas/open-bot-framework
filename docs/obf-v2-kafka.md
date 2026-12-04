@@ -30,6 +30,8 @@ The configured topic, group and partition count are pinned to `DISPATCH_PREFIX` 
 
 ## Configuration
 
+See the [environment example](../.env.example) and [production profile for 3,000 messages/minute](obf-v2-production.md).
+
 | Setting | Default / requirement |
 | --- | --- |
 | `KAFKA_BROKERS` | Required comma-separated brokers |
