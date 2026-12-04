@@ -1,3 +1,4 @@
+import { loggingConfiguration } from './logging';
 import { NestFactory, Reflector } from '@nestjs/core';
 import { AppModule } from './app.module';
 import { NestFastifyApplication, FastifyAdapter } from '@nestjs/platform-fastify';
@@ -14,7 +15,9 @@ import { attachStackLifecycle } from './stack-lifecycle';
 async function bootstrap() {
     // Proxies in front of OBF. Client IP comes from X-Forwarded-For, or the connection IP when it is missing
     const trustProxy = Number(process.env.TRUST_PROXY_HOPS ?? 1);
-    const app = await NestFactory.create<NestFastifyApplication>(AppModule, new FastifyAdapter({ trustProxy }));
+    const app = await NestFactory.create<NestFastifyApplication>(AppModule, new FastifyAdapter({ trustProxy }), {
+        logger: loggingConfiguration().nestLevels
+    });
     // SIGTERM runs the gateway drain (readiness 503, then close sockets) before the server stops
     app.enableShutdownHooks();
     attachStackLifecycle(app, () => app.get(DispatchService).beginDrain());
@@ -51,24 +54,4 @@ async function bootstrap() {
     });
     await app.listen(process.env.PORT ?? 1986, process.env.BIND_HOST ?? '0.0.0.0');
 }
-console.log(` _____                                                                                  _____ 
-( ___ )                                                                                ( ___ )
- |   |~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~|   | 
- |   |                                                                                  |   | 
- |   |   ██████╗ ██████╗ ███████╗███╗   ██╗    ██████╗  ██████╗ ████████╗               |   | 
- |   |  ██╔═══██╗██╔══██╗██╔════╝████╗  ██║    ██╔══██╗██╔═══██╗╚══██╔══╝               |   | 
- |   |  ██║   ██║██████╔╝█████╗  ██╔██╗ ██║    ██████╔╝██║   ██║   ██║                  |   | 
- |   |  ██║   ██║██╔═══╝ ██╔══╝  ██║╚██╗██║    ██╔══██╗██║   ██║   ██║                  |   | 
- |   |  ╚██████╔╝██║     ███████╗██║ ╚████║    ██████╔╝╚██████╔╝   ██║                  |   | 
- |   |   ╚═════╝ ╚═╝     ╚══════╝╚═╝  ╚═══╝    ╚═════╝  ╚═════╝    ╚═╝                  |   | 
- |   |                                                                                  |   | 
- |   |  ███████╗██████╗  █████╗ ███╗   ███╗███████╗██╗    ██╗ ██████╗ ██████╗ ██╗  ██╗  |   | 
- |   |  ██╔════╝██╔══██╗██╔══██╗████╗ ████║██╔════╝██║    ██║██╔═══██╗██╔══██╗██║ ██╔╝  |   | 
- |   |  █████╗  ██████╔╝███████║██╔████╔██║█████╗  ██║ █╗ ██║██║   ██║██████╔╝█████╔╝   |   | 
- |   |  ██╔══╝  ██╔══██╗██╔══██║██║╚██╔╝██║██╔══╝  ██║███╗██║██║   ██║██╔══██╗██╔═██╗   |   | 
- |   |  ██║     ██║  ██║██║  ██║██║ ╚═╝ ██║███████╗╚███╔███╔╝╚██████╔╝██║  ██║██║  ██╗  |   | 
- |   |  ╚═╝     ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝     ╚═╝╚══════╝ ╚══╝╚══╝  ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═╝  |   | 
- |   |                                                                                  |   | 
- |___|~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~|___| 
-(_____)                                                                                (_____)`);
 void bootstrap();

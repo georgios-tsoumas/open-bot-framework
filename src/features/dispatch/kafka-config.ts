@@ -1,3 +1,4 @@
+import { loggingConfiguration } from '../../logging';
 import { ConfigService } from '@nestjs/config';
 import { Kafka, KafkaConfig, logLevel } from 'kafkajs';
 
@@ -18,7 +19,14 @@ export function dispatchKafka(config: ConfigService): Kafka {
         connectionTimeout: 3000,
         requestTimeout: 5000,
         retry: { retries: 2, initialRetryTime: 100, maxRetryTime: 1000 },
-        logLevel: logLevel.ERROR
+        logLevel:
+            logLevel[
+                loggingConfiguration({
+                    LOG_LEVEL: config.get<string>('LOG_LEVEL'),
+                    PINO_LOGGER: config.get<string>('PINO_LOGGER'),
+                    KAFKAJS_LOG_LEVEL: config.get<string>('KAFKAJS_LOG_LEVEL')
+                }).kafkaLevel
+            ]
     };
     if (protocol.startsWith('SASL_')) {
         const mechanism = config.get<string>('KAFKA_SASL_MECHANISM') || 'plain';
