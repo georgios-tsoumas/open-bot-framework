@@ -1,6 +1,6 @@
 {
   "name": "open-bot-framework",
-  "version": "0.0.1",
+  "version": "2.0.0",
   "description": "",
   "author": "Georgios Tsoumas",
   "private": true,
@@ -20,7 +20,7 @@
     "start": "nest start",
     "start:dev": "npm run client:build:dev && concurrently -k -n srv,cli \"nest start --watch\" \"npm:client:watch\"",
     "start:debug": "nest start --debug --watch",
-    "start:prod": "node dist/main",
+    "start:prod": "node dist/src/main.js",
     "lint": "eslint \"{src,apps,libs,test}/**/*.ts\" --fix",
     "test": "jest",
     "test:watch": "jest --watch",
@@ -31,7 +31,11 @@
     "migration:run": "npm run --silent prebuild && npm run --silent build && typeorm migration:run -d dist/ormconfig.js",
     "migration:revert": "npm run --silent prebuild && npm run --silent build && typeorm migration:revert -d dist/ormconfig.js",
     "bump": "npm version minor -m \"chore: release version %s\"",
-    "patch": "npm version patch -m \"chore: release version %s\""
+    "patch": "npm version patch -m \"chore: release version %s\"",
+    "start:api": "node dist/src/main.js",
+    "start:worker": "node dist/src/main-worker.js",
+    "start:gateway": "node dist/src/main-gateway.js",
+    "start:local": "node scripts/start-local.cjs"
   },
   "dependencies": {
     "@fastify/multipart": "^9.3.0",
@@ -56,6 +60,7 @@
     "class-transformer": "^0.5.1",
     "class-validator": "^0.14.2",
     "ioredis": "^5.8.2",
+    "kafkajs": "2.2.4",
     "minio": "^8.0.5",
     "mysql2": "^3.22.1",
     "pg": "^8.16.3",

@@ -16,9 +16,17 @@ import { DirectLineGateway } from './directline.gateway';
 
 class FakeSocket extends EventEmitter {
     readyState: number = WebSocket.OPEN;
-    send = jest.fn();
-    close = jest.fn();
-    frames = () => this.send.mock.calls.map(([raw]) => JSON.parse(raw as string) as Record<string, unknown>);
+    bufferedAmount = 0;
+    send = jest.fn((_data: string, callback?: (error?: Error) => void) => callback?.());
+    close = jest.fn(() => {
+        this.readyState = WebSocket.CLOSING;
+    });
+    terminate = jest.fn(() => {
+        this.readyState = WebSocket.CLOSED;
+        this.emit('close');
+    });
+    ping = jest.fn();
+    frames = () => this.send.mock.calls.map(([raw]) => JSON.parse(raw) as Record<string, unknown>);
 }
 
 const activity = (seq: number, type = 'message') => ({ id: `conv1|${seq}`, type }) as Activity;
@@ -38,7 +46,7 @@ describe('DirectLineGateway', () => {
 
     let gateway: DirectLineGateway;
     let subscriber: { subscribe: jest.Mock; unsubscribe: jest.Mock; on: jest.Mock };
-    let store: { after: jest.Mock };
+    let store: { after: jest.Mock; replayPages: jest.Mock };
     let drainState: DrainStateService;
     let socketLoad: SocketLoadService;
 
@@ -55,7 +63,12 @@ describe('DirectLineGateway', () => {
             unsubscribe: jest.fn().mockResolvedValue(0),
             on: jest.fn()
         };
-        store = { after: jest.fn().mockResolvedValue([]) };
+        store = {
+            after: jest.fn().mockResolvedValue([]),
+            replayPages: jest.fn(async function* (conv: string, after: number | string) {
+                yield await store.after(conv, after);
+            })
+        };
         drainState = new DrainStateService();
         socketLoad = new SocketLoadService(configService);
         gateway = new DirectLineGateway(
@@ -248,6 +261,7 @@ describe('DirectLineGateway', () => {
             expect(drainState.isDraining()).toBe(true);
             expect(ws.close).not.toHaveBeenCalled();
             await jest.advanceTimersByTimeAsync(5000);
+            await jest.advanceTimersByTimeAsync(1000);
             await shutdown;
             expect(ws.close).toHaveBeenCalledWith(1001);
             expect(subscriber.unsubscribe).toHaveBeenCalledWith();
@@ -356,7 +370,7 @@ describe('DirectLineGateway', () => {
             );
             rejectSubscription(new Error('subscriber unavailable'));
             await Promise.all([first, second]);
-            expect(older.close).toHaveBeenCalledWith(1011);
+            expect(older.close).toHaveBeenCalledWith(1001);
             expect(newer.close).toHaveBeenCalledWith(1011);
             expect(store.after).not.toHaveBeenCalled();
         });
@@ -378,15 +392,15 @@ describe('DirectLineGateway', () => {
             expect(store.after).not.toHaveBeenCalled();
             subscribed(1);
             await Promise.all([first, second]);
-            expect(store.after).toHaveBeenCalledTimes(2);
+            expect(store.after).toHaveBeenCalledTimes(1);
             expect(subscriber.subscribe).toHaveBeenCalledTimes(1);
         });
 
-        it('subscribes again when replacing a closing socket', async () => {
+        it('keeps the existing subscription when replacing a closing socket', async () => {
             const older = await connect(streamPath(token));
             older.readyState = WebSocket.CLOSING;
             await connect(streamPath(token));
-            expect(subscriber.subscribe).toHaveBeenCalledTimes(2);
+            expect(subscriber.subscribe).toHaveBeenCalledTimes(1);
         });
     });
 
@@ -416,11 +430,105 @@ describe('DirectLineGateway', () => {
     });
 
     describe('socket load reporting', () => {
+        it('refuses admission at the real transport cap until the replaced socket actually closes', async () => {
+            const config = new ConfigService({ MAX_WS_CONNECTIONS: '2' });
+            socketLoad = new SocketLoadService(config);
+            gateway = new DirectLineGateway(
+                tokenService,
+                store as unknown as ActivityStoreService,
+                subscriber as unknown as Redis,
+                drainState,
+                socketLoad,
+                config
+            );
+            const first = await connect(streamPath(token));
+            await connect(streamPath(token));
+            expect(first.close).toHaveBeenCalledWith(1001);
+            expect(gateway.acceptsUpgrade({ url: streamPath(token) } as IncomingMessage)).toBe(false);
+            first.terminate();
+            expect(socketLoad.count()).toBe(1);
+            expect(gateway.acceptsUpgrade({ url: streamPath(token) } as IncomingMessage)).toBe(true);
+        });
+
+        it('bounds a slow reader and releases all reserved bytes when it closes', async () => {
+            const ws = await connect(streamPath(token));
+            ws.send.mockImplementation(() => undefined); // kernel never accepts these writes
+            ws.bufferedAmount = 4 * 1024 * 1024;
+            gateway.onChannelMessage('obf:conv:conv1', message(1));
+            expect(ws.close).toHaveBeenCalledWith(1013);
+            expect(ws.send).not.toHaveBeenCalled();
+            ws.terminate();
+            expect(socketLoad.metrics().bufferedBytes).toBe(0);
+            expect(socketLoad.metrics().counters.slowReader).toBe(1);
+        });
+
+        it('accounts for writes until their callbacks complete', async () => {
+            const ws = await connect(streamPath(token));
+            let complete: ((error?: Error) => void) | undefined;
+            ws.send.mockImplementation((_data, callback) => {
+                complete = callback;
+            });
+            gateway.onChannelMessage('obf:conv:conv1', message(1));
+            expect(socketLoad.metrics().bufferedBytes).toBeGreaterThan(0);
+            complete?.();
+            expect(socketLoad.metrics().bufferedBytes).toBe(0);
+        });
+
+        it('terminates an unresponsive peer after a missed heartbeat', async () => {
+            const ws = await connect(streamPath(token));
+            gateway['checkHeartbeat']();
+            expect(ws.ping).toHaveBeenCalledTimes(1);
+            ws.emit('pong');
+            gateway['checkHeartbeat']();
+            expect(ws.terminate).not.toHaveBeenCalled();
+            gateway['checkHeartbeat']();
+            expect(ws.terminate).toHaveBeenCalledTimes(1);
+            expect(socketLoad.count()).toBe(0);
+        });
+
+        it('forces a replaced peer closed even when it never acknowledges close', async () => {
+            jest.useFakeTimers();
+            try {
+                const older = await connect(streamPath(token));
+                await connect(streamPath(token));
+                expect(socketLoad.count()).toBe(2);
+                await jest.advanceTimersByTimeAsync(1000);
+                expect(older.terminate).toHaveBeenCalled();
+                expect(socketLoad.count()).toBe(1);
+            } finally {
+                jest.useRealTimers();
+            }
+        });
+
+        it('bounds live traffic waiting for a stalled replay and prevents sending after close', async () => {
+            let release: (value: StoredActivity[]) => void = () => undefined;
+            store.after.mockReturnValueOnce(
+                new Promise<StoredActivity[]>(resolve => {
+                    release = resolve;
+                })
+            );
+            const ws = new FakeSocket();
+            const connecting = gateway.handleConnection(
+                ws as unknown as WebSocket,
+                { url: streamPath(token) } as IncomingMessage
+            );
+            await Promise.resolve();
+            gateway.onChannelMessage(
+                'obf:conv:conv1',
+                JSON.stringify({ seq: 1, activity: { type: 'message', text: 'x'.repeat(1024 * 1024) } })
+            );
+            expect(ws.close).toHaveBeenCalledWith(1013);
+            expect(socketLoad.metrics().bufferedBytes).toBe(0);
+            release([stored(1)]);
+            await connecting;
+            expect(ws.send).not.toHaveBeenCalled();
+        });
+
         it('reports held sockets on connect, replace and close', async () => {
             const first = await connect(streamPath(token));
             expect(socketLoad.count()).toBe(1);
             const replacement = await connect(streamPath(token));
-            expect(socketLoad.count()).toBe(1);
+            expect(socketLoad.count()).toBe(2);
             first.emit('close');
             expect(socketLoad.count()).toBe(1);
             replacement.emit('close');

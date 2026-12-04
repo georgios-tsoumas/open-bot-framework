@@ -119,6 +119,7 @@ export class DirectlineController {
      */
     @Post('conversations/:convId/upload')
     @RouteConfig(perConversation('RATE_LIMIT_UPLOADS_PER_MINUTE', 5))
+    @HttpCode(200)
     async uploadToConversation(
         @Param('convId') convId: string,
         @Headers('authorization') securityKey: string,
@@ -187,8 +188,17 @@ export class DirectlineController {
     createActivity(
         @Param('convId') convId: string,
         @Body() activity: Activity,
-        @Headers('authorization') securityKey: string
+        @Headers('authorization') securityKey: string,
+        @Headers('idempotency-key') idempotencyKey?: string
     ): Promise<unknown> {
+        if (idempotencyKey)
+            return this.directLineService.userReplyToConversation(
+                convId,
+                activity,
+                securityKey,
+                undefined,
+                idempotencyKey
+            );
         return this.directLineService.userReplyToConversation(convId, activity, securityKey);
     }
 }

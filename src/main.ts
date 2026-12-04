@@ -34,7 +34,7 @@ async function bootstrap() {
         origin: true,
         methods: 'GET,HEAD,PUT,PATCH,POST,DELETE,OPTIONS'
     });
-    await app.listen(process.env.PORT ?? 1986, '0.0.0.0');
+    await app.listen(process.env.PORT ?? 1986, process.env.BIND_HOST ?? '0.0.0.0');
 }
 console.log(` _____                                                                                  _____ 
 ( ___ )                                                                                ( ___ )

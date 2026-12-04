@@ -1,0 +1,61 @@
+import { Controller, Get, Inject, Module, Res, Optional } from '@nestjs/common';
+import { ConfigModule, ConfigService } from '@nestjs/config';
+import { JwtModule } from '@nestjs/jwt';
+import { FastifyReply } from 'fastify';
+import Redis from 'ioredis';
+import { RedisModule } from './features/redis/redis.module';
+import { REDIS_CLIENT, REDIS_SUBSCRIBER } from './features/redis/redis.constants';
+import { DrainStateService } from './features/health/drain-state.service';
+import { SocketLoadService } from './features/health/socket-load.service';
+import { DispatchHealthService } from './features/dispatch/dispatch-health.service';
+
+@Controller('health')
+export class RuntimeHealthController {
+    constructor(
+        @Inject(REDIS_CLIENT) private readonly redis: Redis,
+        @Inject(REDIS_SUBSCRIBER) private readonly subscriber: Redis,
+        private readonly drain: DrainStateService,
+        private readonly sockets: SocketLoadService,
+        @Optional() private readonly dispatchHealth?: DispatchHealthService
+    ) {}
+    @Get() live() {
+        return { status: 'ok', version: '2.0.0' };
+    }
+    @Get('ready') ready(@Res({ passthrough: true }) reply: FastifyReply) {
+        const healthy =
+            !this.drain.isDraining() &&
+            this.redis.status === 'ready' &&
+            this.subscriber.status === 'ready' &&
+            (this.dispatchHealth?.ready() ?? true);
+        reply.status(healthy ? 200 : 503);
+        return { status: healthy ? 'ok' : 'unavailable' };
+    }
+    @Get('load') load(@Res({ passthrough: true }) reply: FastifyReply) {
+        const result = this.ready(reply);
+        const full = this.sockets.isFull();
+        if (full) reply.status(503);
+        return {
+            status: result.status === 'ok' && full ? 'full' : result.status,
+            sockets: this.sockets.count(),
+            maxSockets: this.sockets.maxSockets,
+            ...this.sockets.metrics()
+        };
+    }
+}
+
+@Module({
+    imports: [
+        ConfigModule.forRoot({ envFilePath: ['.env.local', '.env'], isGlobal: true }),
+        RedisModule,
+        JwtModule.registerAsync({
+            imports: [ConfigModule],
+            inject: [ConfigService],
+            global: true,
+            useFactory: (config: ConfigService) => ({ secret: config.getOrThrow<string>('JWT_SECRET') })
+        })
+    ],
+    controllers: [RuntimeHealthController],
+    providers: [DrainStateService, SocketLoadService],
+    exports: [DrainStateService, SocketLoadService]
+})
+export class RuntimeModule {}

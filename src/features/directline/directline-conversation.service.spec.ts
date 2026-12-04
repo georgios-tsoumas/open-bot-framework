@@ -1,4 +1,5 @@
 import { BadRequestException, ForbiddenException, UnauthorizedException } from '@nestjs/common';
+import { BotDeliveryException } from '../dispatch/bot-delivery.exception';
 import { ConfigService } from '@nestjs/config';
 import { HttpService } from '@nestjs/axios';
 import { JwtService } from '@nestjs/jwt';
@@ -18,7 +19,8 @@ import { DummyResponseService, DUMMY_RESPONSE_TEXT } from '../dummy-response/dum
 describe('DirectlineConversationService', () => {
     const jwtService = new JwtService({ secret: 'test-secret' });
     const configService = {
-        get: (key: string) => (key === 'DIRECTLINE_SOCKET_URL' ? 'ws://obf' : undefined)
+        get: (key: string) =>
+            key === 'DIRECTLINE_SOCKET_URL' ? 'ws://obf' : key === 'BOT_DISPATCH_MODE' ? 'inline' : undefined
     } as unknown as ConfigService;
     const site = {
         id: 'site1',
@@ -127,7 +129,7 @@ describe('DirectlineConversationService', () => {
         it('does not echo when the bot rejects the message', async () => {
             http.post.mockReturnValueOnce(throwError(() => new Error('bot down')));
             await expect(service.userReplyToConversation('conv1', activity(), validToken)).rejects.toThrow(
-                BadRequestException
+                BotDeliveryException
             );
             expect(publisher.publish).not.toHaveBeenCalled();
         });

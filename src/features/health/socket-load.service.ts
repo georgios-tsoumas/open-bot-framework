@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 
 /**
- * Open WebSockets held by this pod against the soft cap MAX_WS_CONNECTIONS, for the load balancer
+ * Actual open transports held by this pod against MAX_WS_CONNECTIONS, for admission and the load balancer
  * probe. Unset cap means no limit. Lives in HealthModule, like DrainStateService, so the gateway can
  * report its count without a circular import.
  */
@@ -10,6 +10,22 @@ import { ConfigService } from '@nestjs/config';
 export class SocketLoadService {
     readonly maxSockets: number | null;
     private sockets = 0;
+    private bufferedBytes = 0;
+    private bufferLimit = Infinity;
+    private readonly counters: Record<string, number> = {};
+
+    buffers(bytes: number, limit: number): void {
+        this.bufferedBytes = bytes;
+        this.bufferLimit = limit;
+    }
+
+    increment(reason: string): void {
+        this.counters[reason] = (this.counters[reason] ?? 0) + 1;
+    }
+
+    metrics() {
+        return { bufferedBytes: this.bufferedBytes, counters: { ...this.counters } };
+    }
 
     /** Reads MAX_WS_CONNECTIONS and fails startup when it is set but not a positive integer. */
     constructor(configService: ConfigService) {
@@ -37,6 +53,6 @@ export class SocketLoadService {
 
     /** True once the open socket count reaches the cap. Never true without a cap. */
     isFull(): boolean {
-        return this.maxSockets !== null && this.sockets >= this.maxSockets;
+        return (this.maxSockets !== null && this.sockets >= this.maxSockets) || this.bufferedBytes >= this.bufferLimit;
     }
 }

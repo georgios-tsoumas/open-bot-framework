@@ -1,45 +1,122 @@
-services:
-  app:
+# Existing Kafka is required. Add its reachable broker addresses and pre-created
+# topic to .env; see .env.example. This file does not create another Kafka cluster.
+x-obf: &obf
+    image: obf:local
     build: .
-    ports:
-      - "1986:1986"
-      - "1992:1992"
+    init: true
     env_file:
-      - .env
-    environment:
-      TYPEORM_HOST: postgres
-      TYPEORM_PASSWORD: postgres
-      REDIS_URI: redis://redis:6379
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
+        - .env
 
-  postgres:
-    image: postgres:16-alpine
-    environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: obf
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
-      interval: 5s
-      timeout: 5s
-      retries: 5
+x-dispatch-env: &dispatch-env
+    REDIS_URI: redis://redis:6379
+    KAFKA_BROKERS: ${KAFKA_BROKERS:?Set reachable Kafka brokers in .env}
+    KAFKA_DISPATCH_TOPIC: ${KAFKA_DISPATCH_TOPIC:?Provision and set the Kafka topic}
+    KAFKA_DISPATCH_GROUP: ${KAFKA_DISPATCH_GROUP:-obf-local-v2-dispatch-workers}
+    KAFKA_DISPATCH_PARTITIONS: ${KAFKA_DISPATCH_PARTITIONS:-32}
+    DISPATCH_PREFIX: ${DISPATCH_PREFIX:-obf-v2-kafka-local}
 
-  redis:
-    image: redis:7-alpine
-    volumes:
-      - redis_data:/data
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 5s
-      retries: 5
+services:
+    app:
+        <<: *obf
+        command: ['node', 'dist/src/main.js']
+        ports:
+            - '1986:1986'
+        environment:
+            <<: *dispatch-env
+            PORT: 1986
+            TYPEORM_HOST: postgres
+            TYPEORM_PASSWORD: postgres
+        depends_on:
+            postgres:
+                condition: service_healthy
+            redis:
+                condition: service_healthy
+        healthcheck:
+            test:
+                [
+                    'CMD',
+                    'node',
+                    '-e',
+                    "fetch('http://127.0.0.1:1986/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+                ]
+            interval: 5s
+            timeout: 3s
+            start_period: 30s
+            retries: 5
+
+    worker:
+        <<: *obf
+        command: ['node', 'dist/src/main-worker.js']
+        environment:
+            <<: *dispatch-env
+            PORT: 1988
+        depends_on:
+            redis:
+                condition: service_healthy
+        healthcheck:
+            test:
+                [
+                    'CMD',
+                    'node',
+                    '-e',
+                    "fetch('http://127.0.0.1:1988/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+                ]
+            interval: 5s
+            timeout: 3s
+            start_period: 30s
+            retries: 5
+
+    gateway:
+        <<: *obf
+        command: ['node', 'dist/src/main-gateway.js']
+        ports:
+            - '1992:1992'
+            - '127.0.0.1:1987:1987'
+        environment:
+            REDIS_URI: redis://redis:6379
+            PORT: 1987
+            SOCKET_PORT: 1992
+        depends_on:
+            redis:
+                condition: service_healthy
+        healthcheck:
+            test:
+                [
+                    'CMD',
+                    'node',
+                    '-e',
+                    "fetch('http://127.0.0.1:1987/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+                ]
+            interval: 5s
+            timeout: 3s
+            start_period: 30s
+            retries: 5
+
+    postgres:
+        image: postgres:16-alpine
+        environment:
+            POSTGRES_USER: postgres
+            POSTGRES_PASSWORD: postgres
+            POSTGRES_DB: obf
+        volumes:
+            - postgres_data:/var/lib/postgresql/data
+        healthcheck:
+            test: ['CMD-SHELL', 'pg_isready -U postgres']
+            interval: 5s
+            timeout: 5s
+            retries: 5
+
+    redis:
+        image: redis:7-alpine
+        command: ['redis-server', '--appendonly', 'yes', '--appendfsync', 'always', '--maxmemory-policy', 'noeviction']
+        volumes:
+            - redis_data:/data
+        healthcheck:
+            test: ['CMD', 'redis-cli', 'ping']
+            interval: 5s
+            timeout: 5s
+            retries: 5
 
 volumes:
-  postgres_data:
-  redis_data:
+    postgres_data:
+    redis_data:

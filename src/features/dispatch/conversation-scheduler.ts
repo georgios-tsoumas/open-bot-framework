@@ -1,0 +1,74 @@
+/** Bounded asynchronous work pool. A conversation occupies at most one active slot. */
+export class ConversationScheduler {
+    private readonly queues = new Map<
+        string,
+        Array<{ run: () => Promise<boolean>; resolve: (value: boolean) => void; reject: (error: unknown) => void }>
+    >();
+    private readonly ready: string[] = [];
+    private readonly busy = new Set<string>();
+    private readonly changed = new Set<() => void>();
+    private active = 0;
+    private reserved = 0;
+    pending = 0;
+
+    constructor(
+        readonly concurrency: number,
+        readonly maxPending: number
+    ) {}
+
+    async capacity() {
+        while (this.pending + this.reserved >= this.maxPending) await this.waitForChange();
+        this.reserved++;
+        let released = false;
+        return () => {
+            if (released) return;
+            released = true;
+            this.reserved--;
+            this.changed.forEach(resolve => resolve());
+            this.changed.clear();
+        };
+    }
+
+    submit(key: string, run: () => Promise<boolean>): Promise<boolean> {
+        return new Promise((resolve, reject) => {
+            const queue = this.queues.get(key) || [];
+            this.queues.set(key, queue);
+            queue.push({ run, resolve, reject });
+            this.pending++;
+            if (queue.length === 1 && !this.busy.has(key)) this.ready.push(key);
+            this.pump();
+        });
+    }
+
+    private pump() {
+        while (this.active < this.concurrency && this.ready.length) {
+            const key = this.ready.shift()!;
+            const queue = this.queues.get(key)!;
+            const item = queue[0];
+            this.active++;
+            this.busy.add(key);
+            void Promise.resolve()
+                .then(item.run)
+                .then(item.resolve, item.reject)
+                .finally(() => {
+                    queue.shift();
+                    this.pending--;
+                    this.active--;
+                    this.busy.delete(key);
+                    if (queue.length) this.ready.push(key);
+                    else this.queues.delete(key);
+                    this.changed.forEach(resolve => resolve());
+                    this.changed.clear();
+                    this.pump();
+                });
+        }
+    }
+
+    private waitForChange(): Promise<void> {
+        return new Promise(resolve => this.changed.add(resolve));
+    }
+
+    async drain() {
+        while (this.pending) await this.waitForChange();
+    }
+}

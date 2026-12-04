@@ -27,8 +27,64 @@ export const ACTIVITY_RETENTION_MS = 300_000;
 export class ActivityStoreService {
     constructor(@Inject(REDIS_CLIENT) private readonly redis: Redis) {}
 
+    /** Bounded snapshot replay for sockets. Live publications after the snapshot queue in the gateway. */
+    async *replayPages(
+        conversationId: string,
+        afterSeq: number | string,
+        pageSize: number
+    ): AsyncGenerator<StoredActivity[]> {
+        const [seconds, microseconds] = await this.redis.time();
+        const cutoff = Math.max(
+            0,
+            Number(seconds) * 1000 + Math.floor(Number(microseconds) / 1000) - ACTIVITY_RETENTION_MS
+        );
+        const cursor = typeof afterSeq === 'string' && isDeliveryCursor(afterSeq) ? afterSeq : undefined;
+        // Legacy histories are only a migration bridge. Refuse an oversized legacy replay instead of
+        // allocating an unbounded sort; the numeric watermark cannot paginate by publication order.
+        if (!cursor) {
+            const raw = await this.redis.zrangebyscore(
+                activityStoreKey(conversationId),
+                cutoff,
+                '+inf',
+                'LIMIT',
+                0,
+                1025
+            );
+            if (raw.length > 1024)
+                throw new Error('Legacy replay exceeds 1024 activities; history resynchronization required');
+            const legacy = raw
+                .map(entry => JSON.parse(entry) as StoredActivity)
+                .filter(entry => entry.seq > Number(afterSeq))
+                .sort((a, b) => a.seq - b.seq);
+            for (let offset = 0; offset < legacy.length; offset += pageSize)
+                yield legacy.slice(offset, offset + pageSize);
+        }
+        const key = activityStreamKey(conversationId);
+        const latest = await this.redis.xrevrange(key, '+', '-', 'COUNT', 1);
+        if (!latest.length) return;
+        const upper = latest[0][0];
+        let lower =
+            cursor && compareDeliveryCursors(cursor, `v2:${cutoff}-0`) >= 0 ? `(${cursor.slice(3)}` : `${cutoff}-0`;
+        for (;;) {
+            const entries = await this.redis.xrange(key, lower, upper, 'COUNT', pageSize);
+            if (!entries.length) return;
+            yield entries.map(([id, fields]) => ({
+                seq: Number(fields[1]),
+                activity: JSON.parse(fields[3]) as Activity,
+                cursor: `v2:${id}`
+            }));
+            if (entries.length < pageSize || entries[entries.length - 1][0] === upper) return;
+            lower = `(${entries[entries.length - 1][0]}`;
+        }
+    }
+
     /** Allocate the delivery cursor, store and publish without another replica interleaving. */
-    async saveAndPublish(conversationId: string, seq: number, activity: Activity): Promise<void> {
+    async saveAndPublish(
+        conversationId: string,
+        seq: number,
+        activity: Activity,
+        receiptId: string = randomUUID()
+    ): Promise<void> {
         await this.redis.eval(
             `local existing = redis.call('GET', KEYS[2])
              if existing then return existing end
@@ -44,7 +100,7 @@ export class ActivityStoreService {
             2,
             activityStreamKey(conversationId),
             // ioredis resends the same command arguments when its acknowledgement was lost.
-            `${activityStreamKey(conversationId)}:publication:${randomUUID()}`,
+            `${activityStreamKey(conversationId)}:publication:${receiptId}`,
             String(seq),
             JSON.stringify(activity),
             ACTIVITY_RETENTION_MS,

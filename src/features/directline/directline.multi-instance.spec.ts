@@ -122,6 +122,7 @@ integration('DirectLine across two HTTP/WebSocket replicas and real Redis', () =
             clients.push(redis, subscriber);
             await Promise.all([redis.connect(), subscriber.connect()]);
             const config = new ConfigService({
+                BOT_DISPATCH_MODE: 'inline',
                 SOCKET_PORT: '0',
                 SHUTDOWN_DRAIN_MS: '0',
                 DIRECTLINE_HOST: 'http://127.0.0.1',
@@ -232,6 +233,26 @@ integration('DirectLine across two HTTP/WebSocket replicas and real Redis', () =
         await close(replay.ws);
     });
 
+    it('replays a history larger than a page in bounded frames without losing or duplicating activities', async () => {
+        const conv = `${prefix}-paged-history`;
+        const store = apps[0].get(ActivityStoreService);
+        const expected = Array.from(
+            { length: 350 },
+            (_, seq) => ({ id: `${conv}|${seq}`, type: 'message', text: 'x'.repeat(10000) }) as Activity
+        );
+        await Promise.all(expected.map((activity, seq) => store.saveAndPublish(conv, seq, activity)));
+        const replay = await stream(1, conv, tokenFor(conv));
+        await replay.waitFor(frames => frames.flatMap(frame => frame.activities).length === expected.length);
+        expect(replay.activities().map(activity => activity.id)).toEqual(expected.map(activity => activity.id));
+        expect(replay.frames.length).toBeGreaterThan(3);
+        expect(Math.max(...replay.frames.map(frame => Buffer.byteLength(JSON.stringify(frame))))).toBeLessThan(270000);
+        const watermark = replay.frames.at(-1)!.watermark!;
+        await close(replay.ws);
+        const resumed = await stream(0, conv, tokenFor(conv), watermark);
+        await delay(100);
+        expect(resumed.activities()).toEqual([]);
+    }, 10000);
+
     it('replays a lower-ID user echo exactly once after disconnecting during the bot turn', async () => {
         const conv = `${prefix}-late-echo`;
         const token = tokenFor(conv);
@@ -328,11 +349,8 @@ integration('DirectLine across two HTTP/WebSocket replicas and real Redis', () =
             `ws://127.0.0.1:${(wss.address() as AddressInfo).port}/v3/directline/conversations/${conv}/stream?t=${token}`
         );
         sockets.push(ws);
-        const code = await new Promise<number>((resolve, reject) => {
-            ws.once('close', resolve);
-            ws.once('error', reject);
-        });
-        expect(code).toBe(1008);
+        const failure = await new Promise<Error>(resolve => ws.once('error', resolve));
+        expect(failure.message).toContain('401');
     });
 
     it('replays retained legacy records at cutover and then resumes with a delivery cursor', async () => {

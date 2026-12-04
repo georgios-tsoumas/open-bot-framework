@@ -1,4 +1,11 @@
-import { BadRequestException, Injectable, Logger, UnauthorizedException } from '@nestjs/common';
+import {
+    BadRequestException,
+    Injectable,
+    Logger,
+    UnauthorizedException,
+    Optional,
+    ServiceUnavailableException
+} from '@nestjs/common';
 import { Activity, ConversationReference } from 'botframework-schema';
 import { DirectLineTokenPayload } from 'src/dto/directline.dto';
 import { AuthorizationUtils } from '../authorization/authorization.utils';
@@ -15,6 +22,8 @@ import { StorageService } from '../storage/storage.service';
 import { UploadDto } from 'src/dto/upload.dto';
 import { AtomicOperationsService } from '../atomicity/atomic-operations.service';
 import { DummyResponseService } from '../dummy-response/dummy-response.service';
+import { DispatchService, digest } from '../dispatch/dispatch.service';
+import { BotDeliveryException } from '../dispatch/bot-delivery.exception';
 
 @Injectable()
 export class DirectlineConversationService {
@@ -32,7 +41,8 @@ export class DirectlineConversationService {
         private readonly directLineTokenService: DirectlineTokenService,
         private readonly storageService: StorageService,
         private readonly atomicOperationService: AtomicOperationsService,
-        private readonly dummyResponseService: DummyResponseService
+        private readonly dummyResponseService: DummyResponseService,
+        @Optional() private readonly dispatch?: DispatchService
     ) {
         this.expires = Number(this.configService.get<number | string>('JWT_EXPIRATION_SECONDS')) || 3600;
         // Populate host from env/config
@@ -143,10 +153,12 @@ export class DirectlineConversationService {
         conversationId: string,
         activity: Activity,
         authorizationHeader: string,
-        files?: UploadDto[]
+        files?: UploadDto[],
+        idempotencyKey?: string
     ): Promise<unknown> {
         const validPayload = this.verifyConversationToken(conversationId, authorizationHeader);
         this.assertActivity(activity);
+        const fingerprint = digest(JSON.stringify(activity));
 
         // Set bot recipient
         activity.recipient = { id: `${validPayload.bot}@${validPayload.site}`, name: validPayload.bot };
@@ -165,7 +177,21 @@ export class DirectlineConversationService {
             return { id: newActivity.id };
         }
 
-        // Push payload to event endpoint (needs queue)
+        if (this.configService.get<string>('BOT_DISPATCH_MODE') !== 'inline') {
+            if (!this.dispatch) throw new ServiceUnavailableException('Dispatch queue is not configured');
+            return this.dispatch.sendAndWait(
+                {
+                    conversationId,
+                    activity: newActivity,
+                    seq,
+                    endpoint: targetBot.endpoint,
+                    queuedAt: Date.now(),
+                    fingerprint
+                },
+                idempotencyKey
+            );
+        }
+        // Explicit inline benchmark mode; queued dispatch also waits for the bot acknowledgement.
         try {
             await lastValueFrom(
                 this.httpService.post(targetBot.endpoint, newActivity, {
@@ -173,8 +199,8 @@ export class DirectlineConversationService {
                     timeout: 5000
                 })
             );
-        } catch (err) {
-            throw new BadRequestException(`Failed to post to bot endpoint: ${err}`);
+        } catch {
+            throw new BotDeliveryException();
         }
         // Echo to the client only once the bot accepted it. Stored and numbered like bot replies, so
         // a reconnecting client gets its own messages back too.

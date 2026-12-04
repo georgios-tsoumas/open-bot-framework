@@ -5,7 +5,7 @@ import { ACTIVITY_RETENTION_MS, ActivityStoreService } from './activity-store.se
 describe('ActivityStoreService', () => {
     const now = 1_700_000_000_000;
     let multi: { zadd: jest.Mock; zremrangebyscore: jest.Mock; expire: jest.Mock; exec: jest.Mock };
-    let redis: { multi: jest.Mock; zrangebyscore: jest.Mock; xrange: jest.Mock; time: jest.Mock };
+    let redis: { multi: jest.Mock; zrangebyscore: jest.Mock; xrange: jest.Mock; xrevrange: jest.Mock; time: jest.Mock };
     let store: ActivityStoreService;
 
     beforeEach(() => {
@@ -24,6 +24,7 @@ describe('ActivityStoreService', () => {
             multi: jest.fn(() => multi),
             zrangebyscore: jest.fn().mockResolvedValue([]),
             xrange: jest.fn().mockResolvedValue([]),
+            xrevrange: jest.fn().mockResolvedValue([]),
             time: jest.fn().mockResolvedValue([String(now / 1000), '0'])
         };
         store = new ActivityStoreService(redis as unknown as Redis);
@@ -68,6 +69,47 @@ describe('ActivityStoreService', () => {
     });
 
     describe('delivery cursor replay', () => {
+        it('pages a fixed snapshot without chasing newly published activities', async () => {
+            const entry = (n: number) => [
+                `${now}-${n}`,
+                ['seq', String(n), 'activity', JSON.stringify({ id: `conv1|${n}` })]
+            ];
+            redis.xrevrange.mockResolvedValueOnce([entry(2)]);
+            redis.xrange.mockResolvedValueOnce([entry(0), entry(1)]).mockResolvedValueOnce([entry(2)]);
+            const pages: Array<Array<{ seq: number }>> = [];
+            for await (const page of store.replayPages('conv1', `v2:${now - 1}-0`, 2)) pages.push(page);
+            expect(pages.map(page => page.map(item => item.seq))).toEqual([[0, 1], [2]]);
+            expect(redis.xrange).toHaveBeenNthCalledWith(
+                1,
+                'obf:conv:conv1:stream',
+                `(${now - 1}-0`,
+                `${now}-2`,
+                'COUNT',
+                2
+            );
+            expect(redis.xrange).toHaveBeenNthCalledWith(
+                2,
+                'obf:conv:conv1:stream',
+                `(${now}-1`,
+                `${now}-2`,
+                'COUNT',
+                2
+            );
+        });
+
+        it('refuses an oversized legacy history instead of sorting it without a bound', async () => {
+            redis.zrangebyscore.mockResolvedValueOnce(Array(1025).fill('{}'));
+            await expect(store.replayPages('conv1', -1, 128).next()).rejects.toThrow('Legacy replay exceeds');
+            expect(redis.zrangebyscore).toHaveBeenCalledWith(
+                'obf:conv:conv1:activities',
+                now - ACTIVITY_RETENTION_MS,
+                '+inf',
+                'LIMIT',
+                0,
+                1025
+            );
+        });
+
         it('returns publication order even when activity IDs go backwards', async () => {
             redis.xrange.mockResolvedValueOnce([
                 [`${now}-0`, ['seq', '9', 'activity', JSON.stringify({ id: 'conv1|9' })]],

@@ -1,0 +1,302 @@
+import { ConfigService } from '@nestjs/config';
+import { Activity } from 'botframework-schema';
+import { randomUUID } from 'crypto';
+import { createServer, Server } from 'http';
+import { AddressInfo } from 'net';
+import Redis from 'ioredis';
+import { ActivityStoreService } from '../directline/activity-store.service';
+import { DispatchData, DispatchService, digest } from './dispatch.service';
+import { DispatchWorkerService } from './dispatch-worker.service';
+import { conversationChannel } from '../directline/conversation-stream.types';
+import { Admin, Kafka, logLevel } from 'kafkajs';
+
+const integration = process.env.OBF_TEST_REDIS_URI && process.env.OBF_TEST_KAFKA_BROKERS ? describe : describe.skip;
+jest.setTimeout(30000);
+integration('v2 Kafka dispatch with real Redis receipts', () => {
+    let redis: Redis, dispatch: DispatchService, bot: Server, endpoint: string;
+    let workers: DispatchWorkerService[];
+    let received: string[];
+    let ackDelay: number, botStatus: number;
+    let reset: boolean;
+    let active: number, peakActive: number;
+    let delays: Map<string, number>;
+    let prefix: string;
+    let admin: Admin, topic: string;
+    const wait = async (predicate: () => Promise<boolean> | boolean) => {
+        const deadline = Date.now() + 15000;
+        while (!(await predicate())) {
+            if (Date.now() > deadline) throw new Error('test deadline');
+            await new Promise(resolve => setTimeout(resolve, 20));
+        }
+    };
+    const data = (id: string, conv = 'conv'): DispatchData => ({
+        conversationId: `${prefix}-${conv}`,
+        activity: { id: `${prefix}-${conv}|${id}`, type: 'message', text: 'hello' } as Activity,
+        seq: Number(id),
+        endpoint,
+        queuedAt: Date.now(),
+        fingerprint: 'same-body'
+    });
+    const startWorker = async () => {
+        const worker = new DispatchWorkerService(dispatch, new ActivityStoreService(redis));
+        await worker.onModuleInit();
+        workers.push(worker);
+        return worker;
+    };
+    beforeEach(async () => {
+        prefix = `obf-dispatch-test-${randomUUID()}`;
+        received = [];
+        ackDelay = 20;
+        botStatus = 200;
+        reset = false;
+        active = 0;
+        peakActive = 0;
+        delays = new Map();
+        workers = [];
+        redis = new Redis(process.env.OBF_TEST_REDIS_URI!);
+        await redis.ping();
+        bot = createServer((req, res) => {
+            let body = '';
+            req.on('data', chunk => {
+                body += String(chunk);
+            });
+            req.on('end', () => {
+                const id = (JSON.parse(body) as Activity).id!;
+                received.push(id);
+                active++;
+                peakActive = Math.max(peakActive, active);
+                res.once('close', () => {
+                    active--;
+                });
+                if (reset) res.destroy();
+                else setTimeout(() => res.writeHead(botStatus).end('{}'), delays.get(id) ?? ackDelay);
+            });
+        });
+        await new Promise<void>(resolve => bot.listen(0, '127.0.0.1', resolve));
+        endpoint = `http://127.0.0.1:${(bot.address() as AddressInfo).port}`;
+        topic = `obf-local-dispatch-test-${randomUUID()}`;
+        admin = new Kafka({
+            brokers: process.env.OBF_TEST_KAFKA_BROKERS!.split(','),
+            logLevel: logLevel.ERROR
+        }).admin();
+        await admin.connect();
+        await admin.createTopics({ waitForLeaders: true, topics: [{ topic, numPartitions: 1, replicationFactor: 1 }] });
+        dispatch = new DispatchService(
+            redis,
+            new ConfigService({
+                REDIS_URI: process.env.OBF_TEST_REDIS_URI,
+                DISPATCH_PREFIX: `${prefix}-${randomUUID()}`,
+                KAFKA_BROKERS: process.env.OBF_TEST_KAFKA_BROKERS,
+                KAFKA_DISPATCH_TOPIC: topic,
+                KAFKA_DISPATCH_PARTITIONS: '1',
+                KAFKA_SECURITY_PROTOCOL: 'PLAINTEXT',
+                DISPATCH_CONCURRENCY: '4',
+                KAFKA_FETCH_WAIT_MS: '100',
+                DISPATCH_MAX_PENDING: '4',
+                DISPATCH_MAX_AGE_MS: '30000',
+                BOT_HTTP_TIMEOUT_MS: '1000',
+                DISPATCH_SEND_TIMEOUT_MS: '10000'
+            })
+        );
+        await dispatch.onModuleInit();
+    });
+    afterEach(async () => {
+        await Promise.all(workers.map(worker => worker.onModuleDestroy()));
+        await dispatch.onModuleDestroy();
+        await admin.deleteTopics({ topics: [topic] });
+        await admin.disconnect();
+        let cursor = '0';
+        do {
+            const [next, keys] = await redis.scan(cursor, 'MATCH', `${dispatch.prefix}:*`, 'COUNT', 100);
+            cursor = next;
+            if (keys.length) await redis.del(...keys);
+        } while (cursor !== '0');
+        await redis.quit();
+        await new Promise<void>(resolve => bot.close(() => resolve()));
+    });
+
+    it('atomically bounds admission across concurrent producers', async () => {
+        const results = await Promise.allSettled(
+            Array.from({ length: 12 }, (_, i) => dispatch.enqueue(data(String(i))))
+        );
+        expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(4);
+        expect(await redis.zcard(dispatch.admissionKey())).toBe(4);
+    });
+    it('concurrent idempotent requests return one stable activity ID', async () => {
+        const results = await Promise.all(
+            Array.from({ length: 8 }, (_, i) => dispatch.enqueue(data(String(i)), 'retry-key'))
+        );
+        expect(new Set(results.map(result => result.id)).size).toBe(1);
+        expect(await redis.zcard(dispatch.admissionKey())).toBe(1);
+        await expect(
+            dispatch.enqueue({ ...data('99'), fingerprint: 'different-body' }, 'retry-key')
+        ).rejects.toMatchObject({ status: 409 });
+    });
+    it('maintains dispatch order for one conversation with competing workers', async () => {
+        const accepted: Array<{ id: string }> = [];
+        for (let i = 0; i < 4; i++) accepted.push(await dispatch.enqueue(data(String(i))));
+        await Promise.all([startWorker(), startWorker()]);
+        await wait(async () => (await redis.zcard(dispatch.admissionKey())) === 0);
+        expect(received).toEqual(accepted.map(item => item.id));
+        expect(peakActive).toBe(1);
+    });
+    it('expires stale queued work without calling the bot', async () => {
+        const item = data('0');
+        item.queuedAt -= 60000;
+        const accepted = await dispatch.enqueue(item);
+        await startWorker();
+        await wait(async () => (await dispatch.status(accepted.id))?.state === 'expired');
+        expect(received).toEqual([]);
+        expect(await redis.zcard(dispatch.admissionKey())).toBe(0);
+    });
+    it('recovers a pre-existing dispatch claim as uncertain without resending', async () => {
+        const item = data('0');
+        const accepted = await dispatch.enqueue(item);
+        await redis.set(dispatch.attemptKey(digest(`${item.conversationId}\n${item.activity.id}`)), 'started');
+        await startWorker();
+        await wait(async () => (await dispatch.status(accepted.id))?.state === 'uncertain');
+        expect(received).toEqual([]);
+    });
+
+    it('waits for bot acknowledgement and exposes only the activity ID', async () => {
+        ackDelay = 250;
+        await startWorker();
+        const item = data('1');
+        const started = Date.now();
+        const receipt = await dispatch.sendAndWait(item);
+        expect(Date.now() - started).toBeGreaterThanOrEqual(250);
+        expect(receipt).toEqual({ id: item.activity.id });
+        expect(received).toEqual([item.activity.id]);
+    });
+
+    it.each([400, 401, 429, 500, 503])('maps bot HTTP %i to Direct Line BotError', async status => {
+        botStatus = status;
+        await startWorker();
+        await expect(dispatch.sendAndWait(data('1'))).rejects.toMatchObject({
+            status: 502,
+            response: { error: { code: 'BotError', message: 'Failed to send activity: bot returned an error' } }
+        });
+    });
+
+    it.each(['reset', 'timeout'])('maps a bot %s to 502 without echoing failed input', async failure => {
+        reset = failure === 'reset';
+        ackDelay = 250;
+        dispatch.config.set('BOT_HTTP_TIMEOUT_MS', '100');
+        await startWorker();
+        const item = data('1');
+        await expect(dispatch.sendAndWait(item)).rejects.toMatchObject({ status: 502 });
+        expect(await new ActivityStoreService(redis).after(item.conversationId, '-')).toHaveLength(0);
+    });
+
+    it('does not deliver timed-out queued work after a worker starts', async () => {
+        dispatch.config.set('DISPATCH_SEND_TIMEOUT_MS', '100');
+        const item = data('1');
+        await expect(dispatch.sendAndWait(item)).rejects.toMatchObject({ status: 502 });
+        await startWorker();
+        await wait(async () => (await redis.zcard(dispatch.admissionKey())) === 0);
+        expect(received).toEqual([]);
+        expect((await dispatch.status(item.activity.id!))?.state).toBe('expired');
+    });
+
+    it('a duplicate pending send waits for the original acknowledgement and dispatches once', async () => {
+        ackDelay = 250;
+        await startWorker();
+        const first = dispatch.sendAndWait(data('1'), 'same-send');
+        await wait(() => received.length === 1);
+        const second = dispatch.sendAndWait(data('2'), 'same-send');
+        const receipts = await Promise.all([first, second]);
+        expect(receipts[0]).toEqual(receipts[1]);
+        expect(received).toHaveLength(1);
+    });
+
+    it('echoes acknowledged typing through PubSub without retaining it for replay', async () => {
+        const subscriber = redis.duplicate();
+        const item = data('1');
+        item.activity.type = 'typing';
+        item.seq = null;
+        const messages: string[] = [];
+        subscriber.on('message', (_channel, body) => messages.push(body));
+        try {
+            await subscriber.subscribe(conversationChannel(item.conversationId));
+            await startWorker();
+            expect(await dispatch.sendAndWait(item)).toEqual({ id: item.activity.id });
+            await wait(() => messages.length === 1);
+            expect(JSON.parse(messages[0])).toEqual({ seq: null, activity: item.activity });
+            expect(await new ActivityStoreService(redis).after(item.conversationId, '-')).toHaveLength(0);
+        } finally {
+            await subscriber.quit();
+        }
+    });
+
+    it('runs different conversations in one partition concurrently while keeping each conversation FIFO', async () => {
+        ackDelay = 300;
+        await startWorker();
+        const a1 = data('1', 'A'),
+            a2 = data('2', 'A'),
+            b1 = data('1', 'B'),
+            b2 = data('2', 'B');
+        const accepted: Array<{ id: string }> = [];
+        for (const item of [a1, a2, b1, b2]) accepted.push(await dispatch.enqueue(item));
+        await wait(async () => (await redis.zcard(dispatch.admissionKey())) === 0);
+        expect(peakActive).toBe(2);
+        expect(received.filter(id => id.includes('-A|'))).toEqual([a1.activity.id, a2.activity.id]);
+        expect(received.filter(id => id.includes('-B|'))).toEqual([b1.activity.id, b2.activity.id]);
+        for (const receipt of accepted) expect((await dispatch.status(receipt.id))?.state).toBe('acknowledged');
+    });
+
+    it('a fast session cannot commit an offset beyond an unfinished slower session', async () => {
+        const slow = data('1', 'slow'),
+            fast = data('1', 'fast');
+        delays.set(slow.activity.id!, 800);
+        await startWorker();
+        await dispatch.enqueue(slow);
+        await wait(() => received.includes(slow.activity.id!));
+        await dispatch.enqueue(fast);
+        await wait(async () => (await dispatch.status(fast.activity.id!))?.state === 'acknowledged');
+        expect((await dispatch.status(slow.activity.id!))?.state).toBe('dispatching');
+        const before = await admin.fetchOffsets({ groupId: dispatch.groupId, topics: [topic] });
+        expect(BigInt(before[0].partitions[0].offset)).toBeLessThan(1n);
+        await wait(async () => {
+            const after = await admin.fetchOffsets({ groupId: dispatch.groupId, topics: [topic] });
+            return after[0].partitions[0].offset === '2';
+        });
+    });
+
+    it('a shared conversation owner prevents dispatch while another worker still owns the session', async () => {
+        const item = data('1');
+        await redis.set(dispatch.conversationKey(item.conversationId), 'other-worker', 'PX', 10000);
+        await startWorker();
+        const pending = dispatch.sendAndWait(item);
+        await new Promise(resolve => setTimeout(resolve, 200));
+        expect(received).toHaveLength(0);
+        await redis.del(dispatch.conversationKey(item.conversationId));
+        expect(await pending).toEqual({ id: item.activity.id });
+        expect(received).toEqual([item.activity.id]);
+    });
+
+    it('bounds simultaneous bot calls independently of the Kafka partition count', async () => {
+        ackDelay = 250;
+        dispatch.config.set('DISPATCH_CONCURRENCY', '2');
+        await startWorker();
+        for (let i = 0; i < 4; i++) await dispatch.enqueue(data('1', `session-${i}`));
+        await wait(async () => (await redis.zcard(dispatch.admissionKey())) === 0);
+        expect(received).toHaveLength(4);
+        expect(peakActive).toBe(2);
+    });
+
+    it('preserves queued conversation order when a second worker joins and the first leaves mid-flight', async () => {
+        ackDelay = 2000;
+        dispatch.config.set('BOT_HTTP_TIMEOUT_MS', '5000');
+        const first = await startWorker();
+        const items = Array.from({ length: 4 }, (_, i) => data(String(i + 1), 'rebalance'));
+        for (const item of items) await dispatch.enqueue(item);
+        await wait(() => received.length >= 1);
+        await startWorker();
+        await first.onModuleDestroy();
+        workers = workers.filter(worker => worker !== first);
+        await wait(async () => (await redis.zcard(dispatch.admissionKey())) === 0);
+        expect(received).toEqual(items.map(item => item.activity.id));
+        expect(peakActive).toBe(1);
+        for (const item of items) expect((await dispatch.status(item.activity.id!))?.state).toBe('acknowledged');
+    });
+});
