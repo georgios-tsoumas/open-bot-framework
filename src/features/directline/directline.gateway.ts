@@ -23,9 +23,11 @@ import {
     conversationChannel,
     isDeliveryCursor,
     isWatermark,
+    StoredActivity,
     toFrame
 } from './conversation-stream.types';
 import { DirectlineTokenService } from './dirtectline-token.service';
+import { SocketLimits } from './socket-limits';
 
 // RFC 6455 close codes
 const GOING_AWAY = 1001; // pod shutting down; DirectLine clients reconnect
@@ -46,6 +48,14 @@ interface SocketState {
     /** Highest legacy activity sequence sent before switching to delivery cursors. */
     lastSeq: number;
     lastCursor?: string;
+    queuedBytes: number;
+}
+
+interface TransportState {
+    alive: boolean;
+    pendingBytes: number;
+    pendingSince: number;
+    closeTimer?: NodeJS.Timeout;
 }
 
 /**
@@ -63,6 +73,11 @@ export class DirectLineGateway implements OnModuleInit, BeforeApplicationShutdow
     private readonly sockets = new Map<string, SocketState>();
     private readonly socketPort: number;
     private readonly drainMs: number;
+    private readonly limits: SocketLimits;
+    private readonly transports = new Map<WebSocket, TransportState>();
+    private reservedBytes = 0;
+    private heartbeat?: NodeJS.Timeout;
+    private watchdog?: NodeJS.Timeout;
 
     constructor(
         private readonly directLineTokenService: DirectlineTokenService,
@@ -74,6 +89,7 @@ export class DirectLineGateway implements OnModuleInit, BeforeApplicationShutdow
     ) {
         this.socketPort = Number(configService.get<string>('SOCKET_PORT'));
         this.drainMs = Number(configService.get<string>('SHUTDOWN_DRAIN_MS') ?? 5000);
+        this.limits = new SocketLimits(configService);
     }
 
     /**
@@ -85,7 +101,16 @@ export class DirectLineGateway implements OnModuleInit, BeforeApplicationShutdow
         this.subscriber.on('close', () => this.onSubscriberClosed());
         const wss = new WebSocketServer({
             port: this.socketPort,
-            verifyClient: ({ req }: { req: IncomingMessage }) => this.acceptsUpgrade(req)
+            maxPayload: this.limits.maxPayload,
+            perMessageDeflate: false,
+            verifyClient: ({ req }, done) => {
+                if (this.drainState.isDraining() || this.socketLoad.isFull()) {
+                    this.socketLoad.increment('admissionRejected');
+                    done(false, 503, 'Gateway at capacity');
+                } else {
+                    done(this.acceptsUpgrade(req), 401, 'Invalid stream credentials');
+                }
+            }
         });
         this.wss = wss;
         wss.on('connection', (ws: WebSocket, req: IncomingMessage) => void this.handleConnection(ws, req));
@@ -102,6 +127,14 @@ export class DirectLineGateway implements OnModuleInit, BeforeApplicationShutdow
             wss.once('listening', onListening);
         });
         this.logger.log(`WebSocket server listening on ${this.socketPort}`);
+        this.heartbeat = setInterval(() => this.checkHeartbeat(), this.limits.heartbeatMs);
+        this.watchdog = setInterval(() => this.checkSendDeadlines(), Math.min(1000, this.limits.sendTimeoutMs));
+        this.heartbeat.unref();
+        this.watchdog.unref();
+        wss.once('close', () => {
+            clearInterval(this.heartbeat);
+            clearInterval(this.watchdog);
+        });
         wss.on('error', (err: Error) => {
             this.logger.error(`WebSocket error ${err}`);
         });
@@ -109,11 +142,18 @@ export class DirectLineGateway implements OnModuleInit, BeforeApplicationShutdow
 
     /** Refuse upgrades to other paths, and new sockets while the pod drains for shutdown. */
     acceptsUpgrade(req: IncomingMessage): boolean {
-        const pathname = new URL(req.url ?? '', 'http://obf').pathname;
-        return !this.drainState.isDraining() && STREAM_PATH.test(pathname);
+        if (this.drainState.isDraining() || this.socketLoad.isFull()) return false;
+        try {
+            const url = new URL(req.url ?? '', 'http://obf');
+            const payload = this.directLineTokenService.verifyDirectLineToken(url.searchParams.get('t') ?? '');
+            return url.pathname.match(STREAM_PATH)?.[1] === payload.conv;
+        } catch {
+            return false;
+        }
     }
 
     async handleConnection(ws: WebSocket, req: IncomingMessage): Promise<void> {
+        this.trackTransport(ws);
         let conv: string;
         let afterSeq: number | string;
         try {
@@ -133,7 +173,7 @@ export class DirectLineGateway implements OnModuleInit, BeforeApplicationShutdow
             afterSeq = isDeliveryCursor(watermark) ? watermark : isWatermark(watermark) ? Number(watermark) : -1;
         } catch (e: unknown) {
             ws.send(JSON.stringify({ error: e instanceof Error ? e.message : String(e) }));
-            ws.close(POLICY_VIOLATION);
+            this.closeSocket(ws, POLICY_VIOLATION);
             return;
         }
 
@@ -148,30 +188,36 @@ export class DirectLineGateway implements OnModuleInit, BeforeApplicationShutdow
             replaying: true,
             queued: [],
             lastSeq: typeof afterSeq === 'number' ? afterSeq : -1,
-            lastCursor: typeof afterSeq === 'string' ? afterSeq : undefined
+            lastCursor: typeof afterSeq === 'string' ? afterSeq : undefined,
+            queuedBytes: 0
         };
         this.sockets.set(conv, state);
-        this.socketLoad.update(this.sockets.size);
+        if (previous) {
+            this.clearQueue(previous);
+            this.socketLoad.increment('replaced');
+            this.closeSocket(previous.ws, GOING_AWAY);
+        }
         this.logger.verbose(`Web-socket connected for conversation ${conv}`);
         ws.on('close', () => this.onClose(conv, ws));
-        ws.on('error', (err: Error) => {
-            this.logger.error(`WebSocket error ${err}`);
-        });
 
         // Seqs sent in the replay, so a queued live copy of the same activity is not sent twice
         const replayed = state.replayed;
+        const replayTimer = setTimeout(() => {
+            this.socketLoad.increment('replayTimeout');
+            this.clearQueue(state);
+            this.closeSocket(ws, INTERNAL_ERROR);
+        }, this.limits.replayTimeoutMs);
+        replayTimer.unref();
         try {
-            state.subscription =
-                previous?.ws.readyState === WebSocket.OPEN
-                    ? previous.subscription
-                    : this.subscriber.subscribe(conversationChannel(conv));
+            state.subscription = previous
+                ? previous.subscription
+                : this.subscriber.subscribe(conversationChannel(conv));
             await state.subscription;
-            const stored = await this.activityStore.after(conv, afterSeq);
-            if (stored.length > 0) {
-                this.send(ws, {
-                    activities: stored.map(s => s.activity),
-                    watermark: stored[stored.length - 1].cursor ?? String(stored[stored.length - 1].seq)
-                });
+            if (this.sockets.get(conv) !== state || ws.readyState !== WebSocket.OPEN) return;
+            for await (const stored of this.activityStore.replayPages(conv, afterSeq, this.limits.replayPageSize)) {
+                if (this.sockets.get(conv) !== state || ws.readyState !== WebSocket.OPEN) break;
+                if (!stored.length) continue;
+                if (!(await this.sendReplayPage(ws, stored))) break;
                 stored.filter(s => !s.cursor).forEach(s => replayed.add(s.seq));
                 state.replayExpiresAt = Date.now() + ACTIVITY_RETENTION_MS;
                 state.lastSeq = Math.max(state.lastSeq, stored[stored.length - 1].seq);
@@ -179,13 +225,16 @@ export class DirectLineGateway implements OnModuleInit, BeforeApplicationShutdow
             }
         } catch (e: unknown) {
             this.logger.error(`Replay failed for conversation ${conv}: ${String(e)}`);
-            ws.close(INTERNAL_ERROR);
+            this.closeSocket(ws, INTERNAL_ERROR);
         } finally {
+            clearTimeout(replayTimer);
             state.replaying = false;
-            for (const message of state.queued) {
-                this.sendLive(state, message);
+            const queued = state.queued;
+            this.clearQueue(state);
+            if (this.sockets.get(conv) === state && ws.readyState === WebSocket.OPEN) {
+                for (const message of queued) this.sendLive(state, message);
             }
-            state.queued = [];
+            if (!this.sockets.has(conv)) await this.unsubscribe(conv);
         }
         // The socket may have closed while we were subscribing; drop a subscription nobody uses
         if (!this.sockets.has(conv)) {
@@ -198,7 +247,7 @@ export class DirectLineGateway implements OnModuleInit, BeforeApplicationShutdow
             return;
         }
         const state = this.sockets.get(channel.slice(CHANNEL_PREFIX.length));
-        if (!state) {
+        if (!state || state.ws.readyState !== WebSocket.OPEN) {
             return;
         }
         let message: ConversationMessage;
@@ -209,7 +258,21 @@ export class DirectLineGateway implements OnModuleInit, BeforeApplicationShutdow
             return;
         }
         if (state.replaying) {
+            // Ephemeral typing is not replayed and may be discarded under pressure.
+            if (message.seq === null) return;
+            const bytes = Buffer.byteLength(raw);
+            if (
+                state.queuedBytes + bytes > this.limits.replayBytes ||
+                this.reservedBytes + bytes > this.limits.processBytes
+            ) {
+                this.socketLoad.increment('replayOverflow');
+                this.clearQueue(state);
+                this.closeSocket(state.ws, 1013);
+                return;
+            }
             state.queued.push(message);
+            state.queuedBytes += bytes;
+            this.reserve(bytes);
             return;
         }
         this.sendLive(state, message);
@@ -225,7 +288,7 @@ export class DirectLineGateway implements OnModuleInit, BeforeApplicationShutdow
         }
         this.logger.warn(`Redis subscriber disconnected; closing ${this.sockets.size} sockets for replay`);
         for (const { ws } of this.sockets.values()) {
-            ws.close(INTERNAL_ERROR);
+            this.closeSocket(ws, INTERNAL_ERROR);
         }
     }
 
@@ -236,23 +299,28 @@ export class DirectLineGateway implements OnModuleInit, BeforeApplicationShutdow
      */
     async beforeApplicationShutdown() {
         this.drainState.start();
+        clearInterval(this.heartbeat);
+        clearInterval(this.watchdog);
         this.logger.log(`Draining for ${this.drainMs} ms`);
         await new Promise(resolve => setTimeout(resolve, this.drainMs));
-        for (const { ws } of this.sockets.values()) {
-            ws.close(GOING_AWAY);
+        for (const ws of this.transports.keys()) {
+            this.closeSocket(ws, GOING_AWAY);
         }
+        if (this.transports.size) await new Promise(resolve => setTimeout(resolve, this.limits.closeMs));
+        for (const ws of this.transports.keys()) ws.terminate();
+        for (const state of this.sockets.values()) this.clearQueue(state);
         this.sockets.clear();
-        this.socketLoad.update(0);
+        this.socketLoad.update(this.transports.size);
         await this.subscriber.unsubscribe().catch((e: unknown) => this.logger.warn(`Unsubscribe failed: ${String(e)}`));
-        this.wss?.close();
+        if (this.wss) await new Promise<void>(resolve => this.wss!.close(() => resolve()));
     }
 
     private onClose(conv: string, ws: WebSocket) {
         if (this.sockets.get(conv)?.ws !== ws) {
             return;
         }
+        this.clearQueue(this.sockets.get(conv)!);
         this.sockets.delete(conv);
-        this.socketLoad.update(this.sockets.size);
         void this.unsubscribe(conv);
     }
 
@@ -293,9 +361,132 @@ export class DirectLineGateway implements OnModuleInit, BeforeApplicationShutdow
         }
     }
 
-    private send(ws: WebSocket, frame: ActivitySetFrame) {
-        if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify(frame));
+    private async sendReplayPage(ws: WebSocket, stored: StoredActivity[]): Promise<boolean> {
+        // Bound each frame by bytes as well as the Redis page's count. Await writes so replay does
+        // not create a burst of pending frames for an otherwise healthy reader.
+        let batch: StoredActivity[] = [];
+        let bytes = 0;
+        const flush = () =>
+            new Promise<boolean>(resolve => {
+                const last = batch[batch.length - 1];
+                const accepted = this.send(
+                    ws,
+                    { activities: batch.map(entry => entry.activity), watermark: last.cursor ?? String(last.seq) },
+                    resolve
+                );
+                if (!accepted) resolve(false);
+            });
+        for (const entry of stored) {
+            const size = Buffer.byteLength(JSON.stringify(entry.activity));
+            if (batch.length && bytes + size > Math.min(256 * 1024, this.limits.socketBytes / 2)) {
+                if (!(await flush())) return false;
+                batch = [];
+                bytes = 0;
+            }
+            batch.push(entry);
+            bytes += size;
+        }
+        return !batch.length || (await flush());
+    }
+
+    private send(ws: WebSocket, frame: ActivitySetFrame, complete?: (success: boolean) => void): boolean {
+        const transport = this.transports.get(ws);
+        if (!transport || ws.readyState !== WebSocket.OPEN) return false;
+        const data = JSON.stringify(frame);
+        const bytes = Buffer.byteLength(data);
+        if (
+            Math.max(transport.pendingBytes, ws.bufferedAmount || 0) + bytes > this.limits.socketBytes ||
+            this.reservedBytes + bytes > this.limits.processBytes
+        ) {
+            this.socketLoad.increment('slowReader');
+            this.closeSocket(ws, 1013);
+            return false;
+        }
+        if (!transport.pendingBytes) transport.pendingSince = Date.now();
+        transport.pendingBytes += bytes;
+        this.reserve(bytes);
+        try {
+            ws.send(data, error => {
+                complete?.(!error);
+                if (this.transports.get(ws) !== transport) return;
+                transport.pendingBytes -= bytes;
+                this.reserve(-bytes);
+                if (error) {
+                    this.socketLoad.increment('sendError');
+                    this.closeSocket(ws, INTERNAL_ERROR);
+                }
+            });
+        } catch {
+            transport.pendingBytes -= bytes;
+            this.reserve(-bytes);
+            this.closeSocket(ws, INTERNAL_ERROR);
+            return false;
+        }
+        return true;
+    }
+
+    private reserve(bytes: number) {
+        this.reservedBytes += bytes;
+        this.socketLoad.buffers(this.reservedBytes, this.limits.processBytes);
+    }
+
+    private clearQueue(state: SocketState) {
+        this.reserve(-state.queuedBytes);
+        state.queuedBytes = 0;
+        state.queued = [];
+    }
+
+    private trackTransport(ws: WebSocket) {
+        const transport: TransportState = { alive: true, pendingBytes: 0, pendingSince: 0 };
+        this.transports.set(ws, transport);
+        this.socketLoad.update(this.transports.size);
+        ws.on('pong', () => {
+            transport.alive = true;
+        });
+        ws.on('error', () => {
+            this.socketLoad.increment('transportError');
+            this.closeSocket(ws, INTERNAL_ERROR);
+        });
+        ws.once('close', () => {
+            clearTimeout(transport.closeTimer);
+            this.reserve(-transport.pendingBytes);
+            transport.pendingBytes = 0;
+            this.transports.delete(ws);
+            this.socketLoad.update(this.transports.size);
+        });
+    }
+
+    private closeSocket(ws: WebSocket, code: number) {
+        const transport = this.transports.get(ws);
+        if (!transport || transport.closeTimer) return;
+        transport.closeTimer = setTimeout(() => ws.terminate(), this.limits.closeMs);
+        transport.closeTimer.unref();
+        ws.close(code);
+    }
+
+    private checkHeartbeat() {
+        for (const [ws, transport] of this.transports) {
+            if (ws.readyState !== WebSocket.OPEN) continue;
+            if (!transport.alive) {
+                this.socketLoad.increment('heartbeatExpired');
+                ws.terminate();
+                continue;
+            }
+            transport.alive = false;
+            ws.ping();
+        }
+    }
+
+    private checkSendDeadlines() {
+        for (const [ws, transport] of this.transports) {
+            if (
+                ws.readyState === WebSocket.OPEN &&
+                transport.pendingBytes &&
+                Date.now() - transport.pendingSince > this.limits.sendTimeoutMs
+            ) {
+                this.socketLoad.increment('sendTimeout');
+                this.closeSocket(ws, 1013);
+            }
         }
     }
 }

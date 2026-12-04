@@ -1,16 +1,17 @@
-import { Controller, Get, Inject, Res } from '@nestjs/common';
+import { Controller, Get, Inject, Res, Optional } from '@nestjs/common';
 import { FastifyReply } from 'fastify';
 import Redis from 'ioredis';
 import { DataSource } from 'typeorm';
 import { REDIS_CLIENT, REDIS_SUBSCRIBER } from '../redis/redis.constants';
 import { DrainStateService } from './drain-state.service';
 import { SocketLoadService } from './socket-load.service';
+import { DispatchHealthService } from '../dispatch/dispatch-health.service';
 
 const CHECK_TIMEOUT_MS = 1000;
 
 type CheckResult = 'ok' | 'down';
 
-type Checks = { redis: CheckResult; subscriber: CheckResult; db: CheckResult };
+type Checks = { redis: CheckResult; subscriber: CheckResult; db: CheckResult; dispatch?: CheckResult };
 
 interface ReadinessResponse {
     status: 'ok' | 'fail' | 'draining';
@@ -22,6 +23,8 @@ interface LoadResponse {
     checks?: Checks;
     sockets?: number;
     maxSockets?: number | null;
+    bufferedBytes?: number;
+    counters?: Record<string, number>;
 }
 
 /** Resolves 'ok' if the check finishes in time, 'down' if it throws or times out. */
@@ -47,7 +50,8 @@ export class HealthController {
         @Inject(REDIS_SUBSCRIBER) private readonly subscriber: Redis,
         private readonly dataSource: DataSource,
         private readonly drainState: DrainStateService,
-        private readonly socketLoad: SocketLoadService
+        private readonly socketLoad: SocketLoadService,
+        @Optional() private readonly dispatchHealth?: DispatchHealthService
     ) {}
 
     /**
@@ -80,7 +84,7 @@ export class HealthController {
      * GET /health/load
      * Load balancer probe. 503 while draining, when a readiness check fails, or once open sockets reach
      * MAX_WS_CONNECTIONS, so the LB sends new traffic elsewhere. k8s keeps using /health/ready, so a
-     * full pod is not treated as unhealthy. Soft limit: upgrades are never refused at the cap.
+     * full pod is not treated as unhealthy. The gateway also enforces admission locally.
      */
     @Get('load')
     async load(@Res({ passthrough: true }) reply: FastifyReply): Promise<LoadResponse> {
@@ -92,7 +96,13 @@ export class HealthController {
         const healthy = Object.values(checks).every(result => result === 'ok');
         const status = !healthy ? 'fail' : this.socketLoad.isFull() ? 'full' : 'ok';
         reply.status(status === 'ok' ? 200 : 503);
-        return { status, checks, sockets: this.socketLoad.count(), maxSockets: this.socketLoad.maxSockets };
+        return {
+            status,
+            checks,
+            sockets: this.socketLoad.count(),
+            maxSockets: this.socketLoad.maxSockets,
+            ...this.socketLoad.metrics()
+        };
     }
 
     /** Runs the Redis, subscriber and DB checks shared by readiness and load. */
@@ -102,6 +112,13 @@ export class HealthController {
             probe(() => this.dataSource.query('SELECT 1'))
         ]);
         const subscriber: CheckResult = this.subscriber.status === 'ready' ? 'ok' : 'down';
-        return { redis, subscriber, db };
+        return {
+            redis,
+            subscriber,
+            db,
+            ...(this.dispatchHealth
+                ? { dispatch: this.dispatchHealth.ready() ? ('ok' as const) : ('down' as const) }
+                : {})
+        };
     }
 }

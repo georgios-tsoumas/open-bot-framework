@@ -109,7 +109,9 @@ describe('HealthController GET /health/load', () => {
             status: 'ok',
             checks: { redis: 'ok', subscriber: 'ok', db: 'ok' },
             sockets: 2,
-            maxSockets: 3
+            maxSockets: 3,
+            bufferedBytes: 0,
+            counters: {}
         });
         expect(reply.status).toHaveBeenCalledWith(200);
     });

@@ -1,5 +1,7 @@
 # Multi-instance DirectLine (HAP-645)
 
+For OBF 2.0's separate API, Kafka worker and gateway roles, use [the Kafka deployment guide](obf-v2-kafka.md). The delivery/replay rules below still apply; the old combined-replica launch examples are historical.
+
 Changes originate in `georgios-tsoumas/open-bot-framework`, targeting `develop`.
 The Helvia fork synchronizes from that branch after merge. Its deployment pipeline
 is maintained in the fork and is not introduced by this change.
@@ -44,13 +46,15 @@ Rate-limit counters are shared under `obf:rl:`.
 - Point the load balancer probe at `GET /health/load` on `PORT`, healthy = 200.
   It runs the readiness checks and returns `sockets` (open WebSockets on this pod)
   and `maxSockets`. It answers 503 with status `draining`, `fail` (a check is down)
-  or `full` (`sockets` >= `MAX_WS_CONNECTIONS`). Unset `MAX_WS_CONNECTIONS` means
-  no cap (`maxSockets: null`). The cap is soft: upgrades are never refused, so a
-  few sockets can land between probes. If the LB has a separate backend for
+  or `full` (socket or aggregate buffer capacity reached). `sockets` counts actual
+  transports, including ones closing after replacement. Unset `MAX_WS_CONNECTIONS`
+  means no socket-count cap (`maxSockets: null`). The gateway also refuses new
+  upgrades with HTTP 503 at capacity, independently of probe timing. If the LB has a separate backend for
   `SOCKET_PORT`, point its probe at the same HTTP path and port.
 - On shutdown, readiness fails and new sockets are refused before the gateway
   waits `SHUTDOWN_DRAIN_MS` (default 5000), then closes sockets with code 1001.
-  The termination grace period must exceed this drain time.
+  Remaining transports are terminated after `WS_CLOSE_TIMEOUT_MS` (default 1000).
+  The termination grace period must exceed drain plus close time and allow Redis cleanup.
 - Schema synchronization is disabled. TypeORM runs pending migrations before
   listening. The baseline supports PostgreSQL and MySQL. Migration execution is
   not serialized across replicas; validate concurrent startup and existing-schema
@@ -59,6 +63,11 @@ Rate-limit counters are shared under `obf:rl:`.
   the coordinated cutover and require the regression tests to pass in its pipeline.
 
 ## Validation
+
+See [connection resilience experiments](websocket-resilience-experiment.md) for buffering,
+heartbeat and replay limits, controlled bot delays, and the three-process test harness.
+`/health/load` also reports reserved application `bufferedBytes` and cumulative gateway
+event counters. A send-error counter counts failed writes, not unique disconnected clients.
 
 Run `npm run build` and `OBF_TEST_REDIS_URI=redis://127.0.0.1:6379 npm test -- --runInBand`.
 The integration suite runs two independent HTTP/WebSocket applications against
