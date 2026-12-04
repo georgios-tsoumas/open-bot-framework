@@ -24,6 +24,7 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
     private running = false;
     private commitRetry?: NodeJS.Timeout;
     private consumerFailure?: Error;
+    private activeBotRequests = 0;
 
     constructor(
         private readonly dispatch: DispatchService,
@@ -35,6 +36,11 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
             concurrency,
             Math.max(concurrency, positiveInteger(dispatch.config, 'DISPATCH_BUFFER_SIZE', 1024))
         );
+        if (this.health)
+            this.health.workerLoad = () => ({
+                ...this.scheduler.snapshot(),
+                activeBotRequests: this.activeBotRequests
+            });
         this.consumer = dispatch.kafka.consumer({
             groupId: dispatch.groupId,
             allowAutoTopicCreation: false,
@@ -224,6 +230,7 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                 return true;
             }
             let outcome: DeliveryState = 'uncertain';
+            this.activeBotRequests++;
             try {
                 await axios.post(data.endpoint, data.activity, {
                     timeout: Math.max(
@@ -240,6 +247,8 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                 outcome = 'acknowledged';
             } catch (error) {
                 if (axios.isAxiosError(error) && error.response?.status) outcome = 'rejected';
+            } finally {
+                this.activeBotRequests--;
             }
             await redis.set(attemptKey, outcome, 'EX', this.dispatch.retentionSeconds);
             if (outcome === 'acknowledged') await this.echo(record);

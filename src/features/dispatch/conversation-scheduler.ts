@@ -2,7 +2,12 @@
 export class ConversationScheduler {
     private readonly queues = new Map<
         string,
-        Array<{ run: () => Promise<boolean>; resolve: (value: boolean) => void; reject: (error: unknown) => void }>
+        Array<{
+            run: () => Promise<boolean>;
+            resolve: (value: boolean) => void;
+            reject: (error: unknown) => void;
+            queuedAt: number;
+        }>
     >();
     private readonly ready: string[] = [];
     private readonly busy = new Set<string>();
@@ -33,7 +38,7 @@ export class ConversationScheduler {
         return new Promise((resolve, reject) => {
             const queue = this.queues.get(key) || [];
             this.queues.set(key, queue);
-            queue.push({ run, resolve, reject });
+            queue.push({ run, resolve, reject, queuedAt: Date.now() });
             this.pending++;
             if (queue.length === 1 && !this.busy.has(key)) this.ready.push(key);
             this.pump();
@@ -62,6 +67,19 @@ export class ConversationScheduler {
                     this.pump();
                 });
         }
+    }
+
+    snapshot() {
+        let oldest = Date.now();
+        for (const queue of this.queues.values()) if (queue.length) oldest = Math.min(oldest, queue[0].queuedAt);
+        return {
+            activeTasks: this.active,
+            queuedTasks: this.pending - this.active,
+            pendingTasks: this.pending,
+            concurrency: this.concurrency,
+            bufferCapacity: this.maxPending,
+            oldestScheduledAgeMs: Math.max(0, Date.now() - oldest)
+        };
     }
 
     private waitForChange(): Promise<void> {

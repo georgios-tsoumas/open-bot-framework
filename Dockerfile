@@ -27,8 +27,12 @@ WORKDIR /app
 
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
+COPY --from=builder /app/package.json ./package.json
+COPY --from=builder /app/scripts ./scripts
 COPY --from=client-builder /app/client/dist ./client/dist
 
 EXPOSE 1986 1992
 
-CMD ["node", "dist/src/main"]
+ENTRYPOINT ["sh", "scripts/docker-entrypoint.sh"]
+
+CMD ["node", "scripts/start-stack.cjs"]

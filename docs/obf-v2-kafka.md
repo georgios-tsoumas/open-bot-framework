@@ -1,6 +1,6 @@
 # OBF 2.0: Kafka dispatch, ordered conversations and separate gateways
 
-Kafka replaces BullMQ for outbound bot dispatch. Version remains 2.0.0. The API, worker and WebSocket gateway remain separate Nest processes. Existing Redis activity streams and PubSub deliver bot replies and reconnect replay; Redis also holds bounded dispatch admission, attempt receipts and conversation ownership. There is no Redis connection per Kafka partition.
+Kafka replaces BullMQ for outbound bot dispatch. Version remains 2.0.0. The API, worker and WebSocket gateway remain separate Nest processes, supervised together in one container by npm run start:prod. Existing Redis activity streams and PubSub deliver bot replies and reconnect replay; Redis also holds bounded dispatch admission, attempt receipts and conversation ownership. There is no Redis connection per Kafka partition.
 
 ```text
 Client POST -> API -> Kafka (key = conversationId) -> worker -> bot HTTP
@@ -75,7 +75,7 @@ npm run start:local
 
 The provisioning helper accepts only loopback brokers and `obf-local-` topics. It does not alter an existing topic's partition count. Use the existing deployment provisioning process for other environments.
 
-Individual entry points remain `start:api`, `start:worker` and `start:gateway`. `DIRECTLINE_HOST` must point to the API reachable by the bot; `DIRECTLINE_SOCKET_URL` points to the gateway. `BOT_DISPATCH_MODE=inline` is retained only as an explicit inline comparison path. The default path is Kafka.
+Production uses `npm run start:prod` to start all three roles together. Individual entry points `start:api`, `start:worker` and `start:gateway` remain for diagnostics; they are not the production deployment model. See the [stack deployment handoff](obf-stack-deployment.md) for combined health and autoscaling. `DIRECTLINE_HOST` must point to the API reachable by the bot; `DIRECTLINE_SOCKET_URL` points to the gateway. `BOT_DISPATCH_MODE=inline` is retained only as an explicit inline comparison path. The default path is Kafka.
 
 ## Verification
 

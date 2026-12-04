@@ -6,12 +6,20 @@ import { REDIS_CLIENT, REDIS_SUBSCRIBER } from '../redis/redis.constants';
 import { DrainStateService } from './drain-state.service';
 import { SocketLoadService } from './socket-load.service';
 import { DispatchHealthService } from '../dispatch/dispatch-health.service';
+import { StackHealthService } from './stack-health.service';
 
 const CHECK_TIMEOUT_MS = 1000;
 
 type CheckResult = 'ok' | 'down';
 
-type Checks = { redis: CheckResult; subscriber: CheckResult; db: CheckResult; dispatch?: CheckResult };
+type Checks = {
+    redis: CheckResult;
+    subscriber: CheckResult;
+    db: CheckResult;
+    dispatch?: CheckResult;
+    gateway?: CheckResult;
+    worker?: CheckResult;
+};
 
 interface ReadinessResponse {
     status: 'ok' | 'fail' | 'draining';
@@ -51,7 +59,8 @@ export class HealthController {
         private readonly dataSource: DataSource,
         private readonly drainState: DrainStateService,
         private readonly socketLoad: SocketLoadService,
-        @Optional() private readonly dispatchHealth?: DispatchHealthService
+        @Optional() private readonly dispatchHealth?: DispatchHealthService,
+        @Optional() private readonly stack?: StackHealthService
     ) {}
 
     /**
@@ -61,6 +70,15 @@ export class HealthController {
     @Get()
     check(): { status: string } {
         return { status: 'ok' };
+    }
+
+    /** Process liveness across all local roles; dependency outages belong to readiness. */
+    @Get('live')
+    async live(@Res({ passthrough: true }) reply: FastifyReply) {
+        const checks = this.stack?.enabled ? await this.stack.peersReady('') : {};
+        const healthy = Object.values(checks).every(value => value === 'ok');
+        reply.status(healthy ? 200 : 503);
+        return { status: healthy ? 'ok' : 'fail', checks };
     }
 
     /**
@@ -75,6 +93,7 @@ export class HealthController {
             return { status: 'draining' };
         }
         const checks = await this.runChecks();
+        if (this.stack?.enabled) Object.assign(checks, await this.stack.peersReady());
         const healthy = Object.values(checks).every(result => result === 'ok');
         reply.status(healthy ? 200 : 503);
         return { status: healthy ? 'ok' : 'fail', checks };
@@ -87,7 +106,17 @@ export class HealthController {
      * full pod is not treated as unhealthy. The gateway also enforces admission locally.
      */
     @Get('load')
-    async load(@Res({ passthrough: true }) reply: FastifyReply): Promise<LoadResponse> {
+    async load(
+        @Res({ passthrough: true }) reply: FastifyReply
+    ): Promise<LoadResponse | Awaited<ReturnType<StackHealthService['load']>>> {
+        if (this.stack?.enabled) {
+            const checks = await this.runChecks();
+            reply.status(200);
+            return this.stack.load(
+                Object.values(checks).every(value => value === 'ok'),
+                this.drainState.isDraining()
+            );
+        }
         if (this.drainState.isDraining()) {
             reply.status(503);
             return { status: 'draining' };
@@ -103,6 +132,29 @@ export class HealthController {
             maxSockets: this.socketLoad.maxSockets,
             ...this.socketLoad.metrics()
         };
+    }
+
+    /** Numeric samples remain scrapeable at capacity; missing role metrics are omitted, never zeroed. */
+    @Get('metrics')
+    async metrics(@Res({ passthrough: true }) reply: FastifyReply) {
+        if (!this.stack?.enabled) {
+            reply.status(404);
+            return { error: 'Whole-stack metrics require the production launcher' };
+        }
+        const checks = await this.runChecks();
+        const snapshot = await this.stack.load(
+            Object.values(checks).every(value => value === 'ok'),
+            this.drainState.isDraining()
+        );
+        reply.status(200).type('text/plain; version=0.0.4; charset=utf-8');
+        return this.stack.prometheus(snapshot);
+    }
+
+    @Get('admission')
+    async admission(@Res({ passthrough: true }) reply: FastifyReply) {
+        const snapshot = await this.load(reply);
+        reply.status(snapshot.status === 'ok' ? 200 : 503);
+        return snapshot;
     }
 
     /** Runs the Redis, subscriber and DB checks shared by readiness and load. */

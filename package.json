@@ -20,7 +20,7 @@
     "start": "nest start",
     "start:dev": "npm run client:build:dev && concurrently -k -n srv,cli \"nest start --watch\" \"npm:client:watch\"",
     "start:debug": "nest start --debug --watch",
-    "start:prod": "node dist/src/main.js",
+    "start:prod": "node scripts/start-stack.cjs",
     "lint": "eslint \"{src,apps,libs,test}/**/*.ts\" --fix",
     "test": "jest",
     "test:watch": "jest --watch",
@@ -35,7 +35,8 @@
     "start:api": "node dist/src/main.js",
     "start:worker": "node dist/src/main-worker.js",
     "start:gateway": "node dist/src/main-gateway.js",
-    "start:local": "node scripts/start-local.cjs"
+    "start:local": "node scripts/start-stack.cjs --local",
+    "test:launcher": "node --test scripts/start-stack.test.cjs"
   },
   "dependencies": {
     "@fastify/multipart": "^9.3.0",

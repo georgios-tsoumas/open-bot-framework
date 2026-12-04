@@ -4,6 +4,17 @@ import { Injectable } from '@nestjs/common';
 export class DispatchHealthService {
     producer = false;
     consumer?: boolean;
+    apiLoad?: () => { waitingSends: number; maxWaitingSends: number };
+    workerLoad?: () => {
+        activeTasks: number;
+        activeBotRequests: number;
+        queuedTasks: number;
+        pendingTasks: number;
+        concurrency: number;
+        bufferCapacity: number;
+        oldestScheduledAgeMs: number;
+    };
+    globalLoad?: () => Promise<{ pending: number; maxPending: number; earliestDeadlineRequestAgeMs: number | null }>;
     ready() {
         return this.producer && this.consumer !== false;
     }

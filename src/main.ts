@@ -7,6 +7,9 @@ import rateLimit from '@fastify/rate-limit';
 import Redis from 'ioredis';
 import { AllExceptionsFilter } from './filters/exception.filter';
 import { REDIS_CLIENT } from './features/redis/redis.constants';
+import { ProcessLoadService } from './features/health/process-load.service';
+import { DispatchService } from './features/dispatch/dispatch.service';
+import { attachStackLifecycle } from './stack-lifecycle';
 
 async function bootstrap() {
     // Proxies in front of OBF. Client IP comes from X-Forwarded-For, or the connection IP when it is missing
@@ -14,6 +17,18 @@ async function bootstrap() {
     const app = await NestFactory.create<NestFastifyApplication>(AppModule, new FastifyAdapter({ trustProxy }));
     // SIGTERM runs the gateway drain (readiness 503, then close sockets) before the server stops
     app.enableShutdownHooks();
+    attachStackLifecycle(app, () => app.get(DispatchService).beginDrain());
+    const processLoad = app.get(ProcessLoadService);
+    app.getHttpAdapter()
+        .getInstance()
+        .addHook('onRequest', (request, reply, done) => {
+            if (!request.url.startsWith('/health')) {
+                const finish = processLoad.beginRequest();
+                reply.raw.once('finish', finish);
+                reply.raw.once('close', finish);
+            }
+            done();
+        });
     await app.register(multipart, {
         limits: {
             fileSize: (Number(process.env.UPLOAD_MAX_FILE_MB) || 10) * 1024 * 1024,

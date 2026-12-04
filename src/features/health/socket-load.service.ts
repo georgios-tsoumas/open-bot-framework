@@ -27,6 +27,15 @@ export class SocketLoadService {
         return { bufferedBytes: this.bufferedBytes, counters: { ...this.counters } };
     }
 
+    capacity() {
+        return {
+            sockets: this.sockets,
+            maxSockets: this.maxSockets,
+            bufferedBytes: this.bufferedBytes,
+            maxBufferedBytes: Number.isFinite(this.bufferLimit) ? this.bufferLimit : null
+        };
+    }
+
     /** Reads MAX_WS_CONNECTIONS and fails startup when it is set but not a positive integer. */
     constructor(configService: ConfigService) {
         const max = configService.get<string>('MAX_WS_CONNECTIONS');

@@ -45,6 +45,7 @@ jobs:
             - run: npm ci
             - run: npx tsc --noEmit
             - run: npm run build
+            - run: npm run test:launcher
             - run: npm test -- --runInBand
               env:
                   OBF_TEST_REDIS_URI: redis://127.0.0.1:6379
