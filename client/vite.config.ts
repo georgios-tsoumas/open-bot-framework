@@ -18,6 +18,7 @@ export default defineConfig(({ mode }) => {
       },
     },
     build: {
+      target: ['es2020', 'edge88', 'firefox78', 'chrome87', 'safari14'],
       // VITE_WATCH is set by the watch build so it overwrites in place instead
       // of emptying client/dist (which would briefly leave Nest with no files).
       emptyOutDir: !process.env.VITE_WATCH,

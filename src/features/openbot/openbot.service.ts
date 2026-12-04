@@ -5,7 +5,7 @@ import { OpenBotDto } from 'src/dto/openbot.dto';
 import { PaginatedTransform } from 'src/dto/page.dto';
 import { OpenBot } from 'src/entities/openbot.entity';
 import { FindManyOptions, QueryFailedError } from 'typeorm';
-import { Repository } from 'typeorm/repository/Repository';
+import { Repository } from 'typeorm';
 import { Cache } from 'cache-manager';
 
 @Injectable()
