@@ -236,7 +236,10 @@ integration('DirectLine across two HTTP/WebSocket replicas and real Redis', () =
     it('replays a history larger than a page in bounded frames without losing or duplicating activities', async () => {
         const conv = `${prefix}-paged-history`;
         const store = apps[0].get(ActivityStoreService);
-        const expected = Array.from({ length: 350 }, (_, seq) => ({ id: `${conv}|${seq}`, type: 'message', text: 'x'.repeat(10000) } as Activity));
+        const expected = Array.from(
+            { length: 350 },
+            (_, seq) => ({ id: `${conv}|${seq}`, type: 'message', text: 'x'.repeat(10000) }) as Activity
+        );
         await Promise.all(expected.map((activity, seq) => store.saveAndPublish(conv, seq, activity)));
         const replay = await stream(1, conv, tokenFor(conv));
         await replay.waitFor(frames => frames.flatMap(frame => frame.activities).length === expected.length);
