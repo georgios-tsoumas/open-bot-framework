@@ -92,7 +92,10 @@ integration('v2 Kafka dispatch with real Redis receipts', () => {
             logLevel: logLevel.ERROR
         }).admin();
         await admin.connect();
-        await admin.createTopics({ waitForLeaders: false, topics: [{ topic, numPartitions: 1, replicationFactor: 1 }] });
+        await admin.createTopics({
+            waitForLeaders: false,
+            topics: [{ topic, numPartitions: 1, replicationFactor: 1 }]
+        });
         // A newly created topic can briefly report UNKNOWN_TOPIC_OR_PARTITION before its leader
         // appears. Wait for metadata readiness, without retrying the test or masking other errors.
         await wait(async () => {
