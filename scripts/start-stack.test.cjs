@@ -48,6 +48,9 @@ process.on('SIGTERM', () => { if (!process.env.TEST_IGNORE_TERM) { server.close(
     );
     const env = {
         ...process.env,
+        LOG_LEVEL: 'info',
+        PINO_LOGGER: '',
+        KAFKAJS_LOG_LEVEL: '',
         API_PORT: String(ports[0]),
         GATEWAY_HEALTH_PORT: String(ports[1]),
         WORKER_HEALTH_PORT: String(ports[2]),
@@ -127,4 +130,30 @@ test('startup deadline shuts down a stack that never becomes ready', async t => 
     assert.equal((await f.ended)[0], 1);
     assert(f.events.some(e => e.event === 'startup_deadline'));
     assert.equal(f.events.filter(e => e.event === 'child_exit').length, 3);
+});
+
+test('warn suppresses routine supervisor output but preserves child failures and IPC', async t => {
+    const f = await fixture(t, { LOG_LEVEL: 'warn' });
+    await until(() => f.events.some(e => e.event === 'ready'));
+    assert.equal(f.output(), '');
+    process.kill(f.events.find(e => e.event === 'child_started' && e.role === 'worker').pid, 'SIGKILL');
+    assert.equal((await f.ended)[0], 1);
+    assert.match(f.output(), /"level":"ERROR"/);
+    assert.match(f.output(), /"event":"child_exit"/);
+    assert.doesNotMatch(f.output(), /"level":"INFO"/);
+    assert.equal(f.events.filter(e => e.event === 'child_exit').length, 3);
+});
+test('silent keeps lifecycle IPC and graceful shutdown without log output', async t => {
+    const f = await fixture(t, { LOG_LEVEL: 'silent' });
+    await until(() => f.events.some(e => e.event === 'ready'));
+    f.child.kill('SIGTERM');
+    assert.equal((await f.ended)[0], 0);
+    assert.equal(f.output(), '');
+    assert.equal(f.events.filter(e => e.event === 'child_exit').length, 3);
+});
+test('invalid verbosity fails before starting any roles', async t => {
+    const f = await fixture(t, { LOG_LEVEL: 'infro' });
+    assert.equal((await f.ended)[0], 1);
+    assert.equal(f.events.filter(e => e.event === 'child_started').length, 0);
+    assert.match(f.output(), /LOG_LEVEL/);
 });

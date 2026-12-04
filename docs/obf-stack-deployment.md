@@ -20,6 +20,20 @@ On SIGTERM, the supervisor marks the roles draining, stops new user-send admissi
 
 The default startup deadline is 60 seconds; drain delay is 5 seconds; total supervisor shutdown deadline is 45 seconds. Set Kubernetes terminationGracePeriodSeconds to 60. Existing per-conversation FIFO, stable attempt receipts and the Direct Line acknowledgement contract are unchanged.
 
+## Log verbosity
+
+Set `LOG_LEVEL=info` (the code default) for API, worker, gateway and supervisor. Supported thresholds, from most to least verbose, are `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `silent`. Each includes more severe messages; `silent` disables application logger output. Nest `verbose` maps to `trace`, and Nest `log` maps to `info`. Ordinary Nest startup/route `LOG` output is therefore still visible at `info`; use `warn` for a quiet pod that retains warnings and errors. The unfiltered API ASCII banner has been removed.
+
+`PINO_LOGGER=info` is accepted as a scalar-level compatibility alias when `LOG_LEVEL` is unset/empty; this does not install Pino or change Nest's output format. Explicit `LOG_LEVEL` wins. Invalid levels fail startup, rather than silently enabling noisy logging. Startup configuration errors are still written to stderr even with `silent`, and fatal Node/runtime diagnostics are outside application filtering. Changes take effect after restart. Build before running the production launcher: its shared logging configuration is compiled with the application.
+
+KafkaJS now inherits the shared threshold (previously it was hard-coded to ERROR). For independent Kafka diagnostics, set the native `KAFKAJS_LOG_LEVEL` override to `DEBUG`, `INFO`, `WARN`, `ERROR` or `NOTHING`. `fatal`/`silent` map to Kafka NOTHING unless explicitly overridden, because KafkaJS has no fatal severity. Supervisor lifecycle events are INFO; unexpected child exits and startup/shutdown deadlines are ERROR. IPC lifecycle notifications remain available regardless of log verbosity.
+
+### Kafka heartbeat rebalance messages
+
+`The group is rebalancing, so a rejoin is needed` is a Kafka protocol response, often seen during pod startup, shutdown or scaling. KafkaJS 2.2.4 handles this response by rejoining the group. OBF clears its previous partition progress on the subsequent GROUP_JOIN; existing receipt/ownership protections still apply. The ERROR entry alone does not establish a failed send or lost message. It remains at KafkaJS's original severity; it is not suppressed or relabelled by this change.
+
+At INFO, KafkaJS also reports successful group joins, which helps correlate the error with recovery. Repeated rebalances without membership changes need investigation: correlate pod restarts/rollouts, CPU throttling or event-loop stalls, broker/network problems, session timeouts and send failures. Check all replicas use the same topic/group for this environment and that unrelated deployments do not share the group. Do not change group IDs or partition counts to silence the warning. [KafkaJS rebalance FAQ](https://kafka.js.org/docs/faq#what-does-it-mean-to-get-rebalance_in_progress-errors).
+
 ## Ports and health endpoints
 
 Only the API and WebSocket ports need Services/Ingress routing:

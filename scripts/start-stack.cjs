@@ -10,6 +10,8 @@ function configuration({ local = false, root = path.resolve(__dirname, '..') } =
         const file = path.join(root, name);
         if (fs.existsSync(file)) process.loadEnvFile(file);
     }
+    const { loggingConfiguration } = require('../dist/src/logging.js');
+    const logging = loggingConfiguration();
     const integer = (name, fallback, min = 1, max = Number.MAX_SAFE_INTEGER) => {
         const n = Number(process.env[name] || fallback);
         if (!Number.isSafeInteger(n) || n < min || n > max)
@@ -26,6 +28,8 @@ function configuration({ local = false, root = path.resolve(__dirname, '..') } =
         throw new Error('API, worker, gateway health and socket ports must be different');
     const env = {
         ...process.env,
+        LOG_LEVEL: logging.level,
+        KAFKAJS_LOG_LEVEL: logging.kafkaLevel,
         ...(local ? {} : { NODE_ENV: process.env.NODE_ENV || 'production' }),
         DIRECTLINE_HOST: process.env.DIRECTLINE_HOST || (local ? `http://127.0.0.1:${ports.api}` : ''),
         DIRECTLINE_SOCKET_URL: process.env.DIRECTLINE_SOCKET_URL || (local ? `ws://127.0.0.1:${ports.socket}` : ''),
@@ -58,6 +62,7 @@ function configuration({ local = false, root = path.resolve(__dirname, '..') } =
     });
     return {
         env,
+        logging,
         ports,
         roles,
         startupMs: integer('STACK_STARTUP_TIMEOUT_MS', 60000),
@@ -68,6 +73,7 @@ function configuration({ local = false, root = path.resolve(__dirname, '..') } =
 
 function launchStack(options) {
     const config = configuration(options);
+    const { shouldLog } = require('../dist/src/logging.js');
     const children = [];
     let stopping = false;
     let ready = false;
@@ -76,8 +82,12 @@ function launchStack(options) {
         config.env.BIND_HOST && !['0.0.0.0', '::'].includes(config.env.BIND_HOST) ? config.env.BIND_HOST : '127.0.0.1';
     const apiBase = `http://${apiHost.includes(':') ? '[' + apiHost + ']' : apiHost}:${config.ports.api}`;
     const running = child => child.exitCode === null && child.signalCode === null;
-    const notify = event => {
-        console.log(JSON.stringify({ component: 'obf-supervisor', ...event }));
+    const notify = (event, level = 'info') => {
+        if (shouldLog(config.logging.level, level)) {
+            const line = JSON.stringify({ level: level.toUpperCase(), component: 'obf-supervisor', ...event });
+            if (level === 'error') console.error(line);
+            else console.log(line);
+        }
         if (process.send && process.connected) process.send(event);
     };
     const signal = (child, value) => {
@@ -97,10 +107,10 @@ function launchStack(options) {
         stopping = true;
         process.exitCode = code;
         clearTimeout(startupTimer);
-        notify({ event: 'stopping', graceful, code });
+        notify({ event: 'stopping', graceful, code }, code ? 'error' : 'info');
         const force = setTimeout(() => {
             process.exitCode = 1;
-            notify({ event: 'shutdown_deadline' });
+            notify({ event: 'shutdown_deadline' }, 'error');
             children.forEach(({ child }) => signal(child, 'SIGKILL'));
         }, config.shutdownMs);
         try {
@@ -154,16 +164,16 @@ function launchStack(options) {
         children.push({ role, child });
         notify({ event: 'child_started', role, pid: child.pid, port });
         child.once('error', () => {
-            notify({ event: 'child_error', role });
+            notify({ event: 'child_error', role }, 'error');
             void stop(1, false);
         });
         child.once('exit', (code, signal) => {
-            notify({ event: 'child_exit', role, code, signal });
+            notify({ event: 'child_exit', role, code, signal }, stopping ? 'info' : 'error');
             if (!stopping) void stop(1, false);
         });
     }
     startupTimer = setTimeout(() => {
-        notify({ event: 'startup_deadline' });
+        notify({ event: 'startup_deadline' }, 'error');
         void stop(1, false);
     }, config.startupMs);
     void (async () => {
