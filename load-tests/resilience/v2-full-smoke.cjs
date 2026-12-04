@@ -2,7 +2,7 @@
 const fs = require('node:fs'),
     path = require('node:path'),
     assert = require('node:assert/strict');
-const { fork } = require('node:child_process'),
+const { fork, spawn, execFileSync } = require('node:child_process'),
     { randomUUID } = require('node:crypto');
 const bcrypt = require('bcrypt'),
     WebSocket = require('ws');
@@ -23,6 +23,9 @@ async function main() {
         allowedOrigins: new Set([api])
     });
     let testKafka;
+    let containerName, containerEnvFile, launcherChild;
+    const supervised = !!process.env.TEST_LAUNCHER || !!process.env.TEST_DOCKER_IMAGE;
+    const supervisorEvents = [];
     const env = {
         ...process.env,
         BIND_HOST: '127.0.0.1',
@@ -42,6 +45,9 @@ async function main() {
         DIRECTLINE_SOCKET_URL: 'ws://127.0.0.1:25492',
         SOCKET_PORT: '25492',
         SHUTDOWN_DRAIN_MS: '0',
+        STACK_DRAIN_MS: '100',
+        STACK_SHUTDOWN_TIMEOUT_MS: '20000',
+        ...(supervised ? { MAX_WS_CONNECTIONS: '1' } : {}),
         BOT_HTTP_TIMEOUT_MS: '5000',
         BOT_DISPATCH_MODE: 'queued',
         STORAGE_ENDPOINT: 'http://127.0.0.1:1',
@@ -86,11 +92,60 @@ async function main() {
     try {
         testKafka = await createTestKafka(8);
         Object.assign(env, testKafka.env);
-        if (process.env.TEST_LAUNCHER) {
-            const child = fork(path.resolve(__dirname, '../../scripts/start-local.cjs'), [], {
-                env: { ...env, API_PORT: '25486', GATEWAY_HEALTH_PORT: '25487', WORKER_HEALTH_PORT: '25488' },
-                stdio: ['ignore', 'pipe', 'pipe', 'ipc']
-            });
+        if (supervised) {
+            const launchEnv = { ...env, API_PORT: '25486', GATEWAY_HEALTH_PORT: '25487', WORKER_HEALTH_PORT: '25488' };
+            let child;
+            if (process.env.TEST_DOCKER_IMAGE) {
+                containerName = 'obf-stack-smoke-' + randomUUID();
+                containerEnvFile = path.join(output, '.container-test.env');
+                const names =
+                    /^(TYPEORM_|REDIS_URI$|JWT_SECRET$|ADMIN_|DISPATCH_|KAFKA_|DIRECTLINE_|SOCKET_PORT$|SHUTDOWN_|STACK_|BOT_|STORAGE_|RATE_LIMIT_|MAX_WS_CONNECTIONS$|API_PORT$|GATEWAY_HEALTH_PORT$|WORKER_HEALTH_PORT$|BIND_HOST$)/;
+                fs.writeFileSync(
+                    containerEnvFile,
+                    Object.entries(launchEnv)
+                        .filter(([key]) => names.test(key))
+                        .map(([key, value]) => key + '=' + value)
+                        .join('\n'),
+                    { mode: 0o600 }
+                );
+                child = spawn(
+                    'docker',
+                    [
+                        'run',
+                        '--rm',
+                        '--init',
+                        '--network',
+                        'host',
+                        '--name',
+                        containerName,
+                        '--env-file',
+                        containerEnvFile,
+                        process.env.TEST_DOCKER_IMAGE,
+                        ...(process.env.TEST_DOCKER_NPM ? ['npm', 'run', 'start:prod'] : [])
+                    ],
+                    { stdio: ['ignore', 'pipe', 'pipe'] }
+                );
+                let pending = '';
+                child.stdout.on('data', chunk => {
+                    pending += chunk;
+                    let newline;
+                    while ((newline = pending.indexOf('\n')) >= 0) {
+                        const line = pending.slice(0, newline);
+                        pending = pending.slice(newline + 1);
+                        try {
+                            const event = JSON.parse(line);
+                            if (event.component === 'obf-supervisor') supervisorEvents.push(event);
+                        } catch {}
+                    }
+                });
+            } else {
+                child = fork(path.resolve(__dirname, '../../scripts/start-stack.cjs'), [], {
+                    env: launchEnv,
+                    stdio: ['ignore', 'pipe', 'pipe', 'ipc']
+                });
+                child.on('message', data => supervisorEvents.push(data));
+            }
+            launcherChild = child;
             children.push(child);
             const log = fs.createWriteStream(path.join(output, 'launcher.log'));
             child.stdout.pipe(log);
@@ -144,11 +199,31 @@ async function main() {
         });
         bot.configure({ ackMs: 4500, replyMs: 0 });
         const started = Date.now();
-        const accepted = await request(
+        const pendingSend = request(
             `/v3/directline/conversations/${conv.conversationId}/activities`,
             { type: 'message', text: 'hello', from: { id: 'local-user' } },
             conv.token
         );
+        if (supervised) {
+            const sampleDeadline = Date.now() + 3000;
+            let sample;
+            do {
+                await sleep(50);
+                const response = await fetch(api + '/health/load');
+                assert.equal(response.status, 200);
+                sample = await response.json();
+            } while (!sample.roles?.worker?.worker?.activeBotRequests && Date.now() < sampleDeadline);
+            assert.equal(sample.scope, 'pod');
+            assert.equal(sample.status, 'full');
+            assert.equal(sample.sockets, 1);
+            assert.equal(sample.roles.api.waitingSends, 1);
+            assert.equal(sample.roles.worker.worker.activeBotRequests, 1);
+            assert.equal(sample.global.dispatch.pending, 1);
+            assert.equal((await fetch(api + '/health/ready')).status, 200, 'full is ready, not unhealthy');
+            assert.equal((await fetch(api + '/health/admission')).status, 503);
+            assert.match(await (await fetch(api + '/health/metrics')).text(), /obf_stack_load_percent 100/);
+        }
+        const accepted = await pendingSend;
         const postMs = Date.now() - started;
         assert(postMs >= 4500);
         assert.deepEqual(Object.keys(accepted), ['id']);
@@ -190,6 +265,12 @@ async function main() {
         assert.deepEqual(Object.keys(await upload.json()), ['id']);
         assert(Date.now() - uploadStarted >= 300);
         let sdkVerified = false;
+        if (supervised && ws.readyState === WebSocket.OPEN) {
+            await new Promise(resolve => {
+                ws.once('close', resolve);
+                ws.close();
+            });
+        }
         if (process.env.OBF_TEST_DIRECTLINE_MODULE_DIR) {
             const requireClient = require('node:module').createRequire(
                 `${process.env.OBF_TEST_DIRECTLINE_MODULE_DIR}/package.json`
@@ -258,6 +339,52 @@ async function main() {
                 client.end();
             }
         }
+        let stackLifecycleVerified = false;
+        if (supervised) {
+            const worker = supervisorEvents.find(e => e.event === 'child_started' && e.role === 'worker');
+            assert(worker?.pid, 'supervisor reports worker startup');
+            const signalWorker = signal => {
+                if (containerName)
+                    execFileSync('docker', [
+                        'exec',
+                        containerName,
+                        'node',
+                        '-e',
+                        `process.kill(${Number(worker.pid)}, '${signal}')`
+                    ]);
+                else process.kill(worker.pid, signal);
+            };
+            signalWorker('SIGSTOP');
+            try {
+                assert.equal((await fetch(api + '/health/live')).status, 503, 'hung role fails stack liveness');
+                assert.equal((await fetch(api + '/health/ready')).status, 503);
+                const response = await fetch(api + '/health/load');
+                assert.equal(response.status, 200);
+                const sample = await response.json();
+                assert.equal(sample.metricsAvailable, false);
+                assert.equal(sample.loadPercent, null, 'unavailable worker is not idle');
+            } finally {
+                signalWorker('SIGCONT');
+            }
+            const readyDeadline = Date.now() + 15000;
+            while (!(await fetch(api + '/health/ready')).ok) {
+                assert(Date.now() < readyDeadline);
+                await sleep(100);
+            }
+            bot.configure({ ackMs: 2000, replyMs: 0, status: 200, noReply: false });
+            const lastSend = request(
+                `/v3/directline/conversations/${conv.conversationId}/activities`,
+                { type: 'message', text: 'drain', from: { id: 'local-user' } },
+                conv.token
+            );
+            await sleep(300);
+            const ended = new Promise(resolve => launcherChild.once('exit', code => resolve(code)));
+            if (containerName) execFileSync('docker', ['kill', '--signal=TERM', containerName]);
+            else launcherChild.kill('SIGTERM');
+            assert((await lastSend).id, 'in-flight send acknowledges during drain');
+            assert.equal(await ended, 0, 'graceful stack shutdown');
+            stackLifecycleVerified = true;
+        }
         const result = {
             version: '2.0.0',
             fullApi: true,
@@ -269,11 +396,20 @@ async function main() {
             botFailure: { status: failed.status, body: error },
             multipartStatus: upload.status,
             sdkVerified,
+            stackLifecycleVerified,
+            dockerImage: process.env.TEST_DOCKER_IMAGE || null,
+            npmStartProd: !!process.env.TEST_DOCKER_NPM,
             callbackErrors: events.filter(e => e.event === 'bot_callback_error').length
         };
         fs.writeFileSync(path.join(output, 'summary.json'), JSON.stringify(result, null, 2));
         console.log(JSON.stringify(result));
     } finally {
+        if (containerName) {
+            try {
+                execFileSync('docker', ['stop', '-t', '25', containerName], { stdio: 'ignore' });
+            } catch {}
+        }
+        if (containerEnvFile) fs.rmSync(containerEnvFile, { force: true });
         ws?.terminate();
         await bot.close();
         await Promise.all(

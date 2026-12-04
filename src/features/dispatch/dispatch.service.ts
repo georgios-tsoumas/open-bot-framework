@@ -55,6 +55,7 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
     private closing = false;
     private polling = false;
     private activeSends = 0;
+    private draining = false;
     private readonly waiters = new Set<{
         id: string;
         deadline: number;
@@ -89,6 +90,26 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
         this.retentionSeconds = positiveInteger(config, 'DISPATCH_RETENTION_SECONDS', 86400);
         if (this.retentionSeconds * 1000 <= this.maxAgeMs)
             throw new Error('Dispatch retention must exceed maximum job age');
+        if (this.health) {
+            this.health.apiLoad = () => ({ waitingSends: this.activeSends, maxWaitingSends: this.maxPending });
+            this.health.globalLoad = async () => {
+                const [pending, first] = await Promise.all([
+                    this.redis.zcard(this.admissionKey()),
+                    this.redis.zrange(this.admissionKey(), 0, 0)
+                ]);
+                const raw = first[0] ? await this.redis.get(this.receiptKey(first[0])) : null;
+                const record = raw ? (JSON.parse(raw) as DispatchRecord) : null;
+                return {
+                    pending,
+                    maxPending: this.maxPending,
+                    earliestDeadlineRequestAgeMs: record
+                        ? Math.max(0, Date.now() - record.data.queuedAt)
+                        : pending
+                          ? null
+                          : 0
+                };
+            };
+        }
     }
 
     async onModuleInit() {
@@ -145,7 +166,7 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
 
     /** A successful Direct Line POST acknowledges bot delivery, never queue admission. */
     async sendAndWait(data: DispatchData, idempotencyKey?: string): Promise<{ id: string }> {
-        if (this.closing || this.activeSends >= this.maxPending)
+        if (this.closing || this.draining || this.activeSends >= this.maxPending)
             throw new ServiceUnavailableException('Bot dispatch at capacity');
         this.activeSends++;
         try {
@@ -165,6 +186,10 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
         } finally {
             this.activeSends--;
         }
+    }
+
+    beginDrain() {
+        this.draining = true;
     }
 
     /** One bounded MGET per tick for all waiting HTTP requests; no Redis subscription race. */

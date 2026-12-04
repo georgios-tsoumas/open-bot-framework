@@ -6,7 +6,7 @@ Target: **3,000 messages/minute (50/second)**. The local experiment passed at th
 
 There are no new SQL migrations or entity changes in this release. Existing bot/site credentials and conversation storage formats remain usable. Direct Line success still waits for the bot HTTP acknowledgement and returns only the activity ID. Bot errors/timeouts now correctly return 502 BotError instead of the earlier OBF 400. Clients that special-cased the old incorrect 400 need to accept 502.
 
-This is a deployment-breaking change from the single-process image: the default entry point starts the API only. Kafka is required by API/worker startup. Launch these three roles using the same image:
+The production image now starts all three roles together in one container. Keep one complete stack per pod and use npm run start:prod (the Docker default invokes its launcher directly). Kafka is required by API/worker startup. The individual role commands below are internal/diagnostic entry points, not separate deployments:
 
 | Role | Command | HTTP readiness port | Public traffic |
 | --- | --- | --- | --- |
@@ -14,19 +14,19 @@ This is a deployment-breaking change from the single-process image: the default 
 | Worker | node dist/src/main-worker.js | 1988 | None |
 | Gateway | node dist/src/main-gateway.js | 1987 | WebSockets on 1992 |
 
-Use /health/ready for each role. Route WebSocket load-balancer probes to the **gateway's** /health/load, not the API's socket count. Keep the existing public REST and WebSocket URLs by updating their backend routing. Keep JWT_SECRET and REDIS_URI consistent across all roles. The API also retains the existing PostgreSQL, storage and admin settings.
+Use the API port for combined /health/live, /health/ready, /health/load and /health/metrics. Capacity-aware load balancers should use /health/admission; /health/load now remains HTTP 200 for metrics collection even when full. Keep the existing public REST and WebSocket URLs by updating their backend routing. Keep JWT_SECRET and REDIS_URI consistent across all roles. The API also retains the existing PostgreSQL, storage and admin settings.
 
-The checked-in docker-compose.yml demonstrates all three roles against existing Kafka; it is a local example, not a Kubernetes deployment. The existing Helvia image-only deploy workflow cannot create the missing worker/gateway roles. Prepare that deployment configuration before syncing this fork into Helvia.
+The checked-in docker-compose.yml runs one application container containing all three roles against existing Kafka. Remove any old command override that launches only the API and update the probes and autoscaling integration as described in the [DevOps handoff](obf-stack-deployment.md). The image-only deployment workflow does not configure the autoscaler or probes.
 
 At cutover, stop admission to the old dispatch path and drain its active sends before starting the new path for the same conversations. Existing sockets may reconnect and replay through the new gateways. Do not mix old inline dispatch and new queued dispatch for a conversation and claim their sends are ordered together. No Redis flush is required. Rollback similarly requires draining/stopping Kafka workers first.
 
 ## Replica layout
 
-For three available application instances, place one API process, one worker process and one gateway process on each instance (for example separate containers in each replica). That gives **three replicas of every role**, with independent event loops. Route the existing public ports to their respective roles. Alternatively deploy these roles independently with at least two replicas of each and spread them across failure domains.
+For three available application instances, run one complete-stack container per pod. Each supervisor starts one API, one worker and one gateway process, so three pods provide three replicas of every role. All roles always scale together. Keep the existing REST and WebSocket ports routed to these pods.
 
 Start with **256 concurrent bot calls per worker**. At 50/second and 4.5 seconds per call, expected steady-state occupancy is approximately 225 calls across the service. Three workers provide a 768-call configured ceiling; losing one leaves 512. This is a concurrency allowance, not a throughput guarantee or a promise to hbf-bot that bursts will be safe. Each conversation still has only one active send. The tested performance run used one worker; multi-worker ordering tests passed, but three-replica production failover capacity has not been measured.
 
-Do not split exactly three single-process replicas into one API, one worker and one gateway in production: losing any role would interrupt service. If the existing instance resource limits cannot accommodate three processes, size the separate deployments before rollout.
+Do not split exactly three single-process replicas into one API, one worker and one gateway in production: losing any role would interrupt service. If the existing instance resource limits cannot accommodate all three processes and the supervisor, adjust the complete-stack pod budget before rollout.
 
 ## Environment profile
 

@@ -8,6 +8,7 @@ import { REDIS_CLIENT, REDIS_SUBSCRIBER } from './features/redis/redis.constants
 import { DrainStateService } from './features/health/drain-state.service';
 import { SocketLoadService } from './features/health/socket-load.service';
 import { DispatchHealthService } from './features/dispatch/dispatch-health.service';
+import { ProcessLoadService } from './features/health/process-load.service';
 
 @Controller('health')
 export class RuntimeHealthController {
@@ -16,7 +17,8 @@ export class RuntimeHealthController {
         @Inject(REDIS_SUBSCRIBER) private readonly subscriber: Redis,
         private readonly drain: DrainStateService,
         private readonly sockets: SocketLoadService,
-        @Optional() private readonly dispatchHealth?: DispatchHealthService
+        @Optional() private readonly dispatchHealth?: DispatchHealthService,
+        @Optional() private readonly processLoad?: ProcessLoadService
     ) {}
     @Get() live() {
         return { status: 'ok', version: '2.0.0' };
@@ -34,11 +36,17 @@ export class RuntimeHealthController {
         const result = this.ready(reply);
         const full = this.sockets.isFull();
         if (full) reply.status(503);
+        const worker = this.dispatchHealth?.workerLoad?.();
         return {
             status: result.status === 'ok' && full ? 'full' : result.status,
             sockets: this.sockets.count(),
             maxSockets: this.sockets.maxSockets,
-            ...this.sockets.metrics()
+            ...this.sockets.metrics(),
+            role: worker ? 'worker' : 'gateway',
+            sampledAt: new Date().toISOString(),
+            process: this.processLoad?.snapshot(),
+            gateway: worker ? undefined : this.sockets.capacity(),
+            worker
         };
     }
 }
@@ -55,7 +63,7 @@ export class RuntimeHealthController {
         })
     ],
     controllers: [RuntimeHealthController],
-    providers: [DrainStateService, SocketLoadService],
+    providers: [DrainStateService, SocketLoadService, ProcessLoadService],
     exports: [DrainStateService, SocketLoadService]
 })
 export class RuntimeModule {}
