@@ -86,6 +86,22 @@ describe('whole-pod load aggregation', () => {
         expect(stack.prometheus(sample)).toContain('obf_stack_metrics_available 0');
     });
 
+    it('exposes rate waiting separately from active bot calls and labels overloads as a counter', async () => {
+        const sample = await stack.load(true, false);
+        Object.assign(sample.roles.worker!.worker!, {
+            rateLimitedTasks: 3,
+            endpointRatePerSecond: 10,
+            endpointBurst: 1,
+            overloadResponses: 2
+        });
+        const metrics = stack.prometheus(sample);
+        expect(metrics).toContain('obf_worker_rate_limited_tasks 3');
+        expect(metrics).toContain('obf_bot_endpoint_rate_per_second 10');
+        expect(metrics).toContain('obf_bot_endpoint_burst 1');
+        expect(metrics).toContain('# TYPE obf_bot_overload_responses_total counter');
+        expect(metrics).toContain('obf_bot_overload_responses_total 2');
+    });
+
     it('does not treat a worker dependency failure as ready', async () => {
         workerReady = false;
         expect(await stack.peersReady()).toEqual({ gateway: 'ok', worker: 'down' });

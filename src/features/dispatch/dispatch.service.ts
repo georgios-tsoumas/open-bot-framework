@@ -14,7 +14,7 @@ import { Activity } from 'botframework-schema';
 import { createHash } from 'crypto';
 import { Kafka, Producer, Partitioners } from 'kafkajs';
 import Redis from 'ioredis';
-import { REDIS_CLIENT } from '../redis/redis.constants';
+import { REDIS_CLIENT, REDIS_SUBSCRIBER } from '../redis/redis.constants';
 import { positiveInteger } from '../directline/socket-limits';
 import { BotDeliveryException } from './bot-delivery.exception';
 import { dispatchKafka } from './kafka-config';
@@ -56,6 +56,16 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
     private polling = false;
     private activeSends = 0;
     private draining = false;
+    private wakeVersion = 0;
+    private nextReceiptSweep = 0;
+    private readonly dirtyReceipts = new Set<string>();
+    private wakePoll?: () => void;
+    private readonly onCompletion = (channel: string, id: string) => {
+        if (channel === this.completionChannel() && [...this.waiters].some(waiter => waiter.id === id)) {
+            this.dirtyReceipts.add(id);
+            this.wakeAcknowledgements();
+        }
+    };
     private readonly waiters = new Set<{
         id: string;
         deadline: number;
@@ -67,7 +77,8 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
     constructor(
         @Inject(REDIS_CLIENT) readonly redis: Redis,
         readonly config: ConfigService,
-        @Optional() private readonly health?: DispatchHealthService
+        @Optional() private readonly health?: DispatchHealthService,
+        @Optional() @Inject(REDIS_SUBSCRIBER) private readonly subscriber?: Redis
     ) {
         this.prefix = config.get<string>('DISPATCH_PREFIX') || 'obf-v2-kafka';
         this.topic = config.getOrThrow<string>('KAFKA_DISPATCH_TOPIC');
@@ -134,6 +145,11 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
         if ((await this.redis.get(`${this.prefix}:topology`)) !== topology)
             throw new Error('Dispatch topology changed; drain and migrate to a new DISPATCH_PREFIX and topic');
         await this.producer.connect();
+        if (this.subscriber) {
+            this.subscriber.on('message', this.onCompletion);
+            // PubSub only accelerates durable receipt reads; polling covers reconnects and missed events.
+            await this.subscriber.subscribe(this.completionChannel());
+        }
         if (this.health) this.health.producer = true;
         this.reconciliation = setInterval(() => {
             void this.reconcileReservations().catch(() => this.logger.warn('Admission reconciliation unavailable'));
@@ -149,6 +165,9 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
     }
     admissionKey() {
         return `${this.prefix}:pending`;
+    }
+    completionChannel() {
+        return `${this.prefix}:completed`;
     }
 
     async status(activityId: string): Promise<{ state: DeliveryState; updatedAt: number } | null> {
@@ -181,6 +200,8 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
                     resolve,
                     reject
                 });
+                this.dirtyReceipts.add(receipt.id);
+                this.wakeAcknowledgements();
                 void this.pollAcknowledgements();
             });
         } finally {
@@ -192,13 +213,44 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
         this.draining = true;
     }
 
-    /** One bounded MGET per tick for all waiting HTTP requests; no Redis subscription race. */
+    private wakeAcknowledgements() {
+        this.wakeVersion++;
+        this.wakePoll?.();
+    }
+
+    private async waitForAcknowledgement(version: number) {
+        if (version !== this.wakeVersion || this.closing) return;
+        await new Promise<void>(resolve => {
+            const finish = () => {
+                clearTimeout(timer);
+                this.wakePoll = undefined;
+                resolve();
+            };
+            let earliest = this.nextReceiptSweep;
+            for (const waiter of this.waiters) earliest = Math.min(earliest, waiter.deadline);
+            const timer = setTimeout(finish, Math.max(1, earliest - Date.now()));
+            this.wakePoll = finish;
+        });
+    }
+
+    /** Coalesce wakeups into one bounded MGET. Notifications never establish delivery on their own. */
     private async pollAcknowledgements() {
         if (this.polling) return;
         this.polling = true;
         try {
             while (this.waiters.size && !this.closing) {
-                const batch = [...this.waiters];
+                const version = this.wakeVersion;
+                const now = Date.now();
+                const sweep = now >= this.nextReceiptSweep;
+                const batch = [...this.waiters].filter(
+                    waiter => sweep || this.dirtyReceipts.has(waiter.id) || now >= waiter.deadline
+                );
+                if (sweep) this.nextReceiptSweep = now + positiveInteger(this.config, 'DISPATCH_ACK_POLL_MS', 100);
+                batch.forEach(waiter => this.dirtyReceipts.delete(waiter.id));
+                if (!batch.length) {
+                    await this.waitForAcknowledgement(version);
+                    continue;
+                }
                 try {
                     const states = await this.redis.mget(...batch.map(waiter => this.statusKey(waiter.id)));
                     const expired: typeof batch = [];
@@ -208,12 +260,15 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
                             : undefined;
                         if (state === 'acknowledged') {
                             this.waiters.delete(waiter);
+                            this.dirtyReceipts.delete(waiter.id);
                             waiter.resolve({ id: waiter.id });
                         } else if (state === 'rejected' || state === 'uncertain' || state === 'expired') {
                             this.waiters.delete(waiter);
+                            this.dirtyReceipts.delete(waiter.id);
                             waiter.reject(new BotDeliveryException());
                         } else if (Date.now() >= waiter.deadline) {
                             this.waiters.delete(waiter);
+                            this.dirtyReceipts.delete(waiter.id);
                             expired.push(waiter);
                         }
                     });
@@ -232,10 +287,11 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
                     // The bot outcome cannot be confirmed: never report success on a Redis failure.
                     batch.forEach(waiter => {
                         this.waiters.delete(waiter);
+                        this.dirtyReceipts.delete(waiter.id);
                         waiter.reject(new BotDeliveryException());
                     });
                 }
-                if (this.waiters.size) await new Promise(resolve => setTimeout(resolve, 20));
+                if (this.waiters.size) await this.waitForAcknowledgement(version);
             }
         } finally {
             this.polling = false;
@@ -344,7 +400,13 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
         if (this.health) this.health.producer = false;
         this.waiters.forEach(waiter => waiter.reject(new BotDeliveryException()));
         this.waiters.clear();
+        this.dirtyReceipts.clear();
+        this.wakeAcknowledgements();
         clearInterval(this.reconciliation);
+        if (this.subscriber) {
+            this.subscriber.removeListener('message', this.onCompletion);
+            await this.subscriber.unsubscribe(this.completionChannel()).catch(() => undefined);
+        }
         await this.producer.disconnect();
     }
 }

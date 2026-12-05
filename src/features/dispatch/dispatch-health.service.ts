@@ -13,6 +13,10 @@ export class DispatchHealthService {
         concurrency: number;
         bufferCapacity: number;
         oldestScheduledAgeMs: number;
+        rateLimitedTasks?: number;
+        endpointRatePerSecond?: number;
+        endpointBurst?: number;
+        overloadResponses?: number;
     };
     globalLoad?: () => Promise<{ pending: number; maxPending: number; earliestDeadlineRequestAgeMs: number | null }>;
     ready() {

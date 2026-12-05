@@ -86,6 +86,11 @@ async function main() {
     }).compile();
     const app = module.createNestApplication(new FastifyAdapter(), { logger: false });
     await app.listen(Number(process.env.TEST_API_PORT || 0), '127.0.0.1');
+    // Controlled polling baseline for the completion-notification benchmark only.
+    if (process.env.TEST_ROLE === 'api' && process.env.TEST_DISABLE_ACK_NOTIFICATIONS === '1') {
+        const dispatch = app.get(component('dispatch/dispatch.service', 'DispatchService'));
+        await subscriber.unsubscribe(dispatch.completionChannel());
+    }
     const url = await app.getUrl();
     const gateway = process.env.TEST_ROLE === 'api' ? undefined : app.get(DirectLineGateway);
     const wsUrl = gateway ? `ws://127.0.0.1:${gateway.wss.address().port}` : process.env.TEST_GATEWAY_URL;
