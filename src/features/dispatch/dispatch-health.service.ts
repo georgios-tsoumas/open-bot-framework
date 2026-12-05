@@ -17,6 +17,21 @@ export class DispatchHealthService {
         endpointRatePerSecond?: number;
         endpointBurst?: number;
         overloadResponses?: number;
+        adaptiveEnabled?: boolean;
+        adaptiveConnections?: Array<{
+            connection: string;
+            rate: number;
+            replyMs: number;
+            updates: number;
+            successes: number;
+            failures: number;
+            skipped: number;
+            cells: number;
+            reason: string;
+        }>;
+        minimumConcurrency?: number;
+        maximumConcurrency?: number;
+        capacityLimited?: boolean;
     };
     globalLoad?: () => Promise<{ pending: number; maxPending: number; earliestDeadlineRequestAgeMs: number | null }>;
     ready() {

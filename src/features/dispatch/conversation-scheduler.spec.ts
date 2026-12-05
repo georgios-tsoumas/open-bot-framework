@@ -29,3 +29,34 @@ it('reserves buffer space across concurrent partition readers until queued work 
     await scheduler.drain();
     expect(scheduler.pending).toBe(0);
 });
+
+it('resizes without overlapping one conversation or interrupting active jobs', async () => {
+    const scheduler = new ConversationScheduler(1, 8);
+    const releases: Array<() => void> = [];
+    const started: string[] = [];
+    const job = (name: string) => async () => {
+        started.push(name);
+        await new Promise<void>(resolve => releases.push(resolve));
+        return true;
+    };
+    const a = scheduler.submit('same', job('a'));
+    const b = scheduler.submit('same', job('b'));
+    const c = scheduler.submit('other', job('c'));
+    await new Promise(resolve => setImmediate(resolve));
+    expect(started).toEqual(['a']);
+    scheduler.resize(3);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(started).toEqual(['a', 'c']);
+    scheduler.resize(1);
+    releases.shift()!();
+    await a;
+    await new Promise(resolve => setImmediate(resolve));
+    expect(started).toEqual(['a', 'c']);
+    releases.shift()!();
+    await c;
+    await new Promise(resolve => setImmediate(resolve));
+    expect(started).toEqual(['a', 'c', 'b']);
+    releases.shift()!();
+    await b;
+    await scheduler.drain();
+});

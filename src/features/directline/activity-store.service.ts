@@ -84,8 +84,8 @@ export class ActivityStoreService {
         seq: number,
         activity: Activity,
         receiptId: string = randomUUID()
-    ): Promise<void> {
-        await this.redis.eval(
+    ): Promise<string> {
+        const cursor = await this.redis.eval(
             `local existing = redis.call('GET', KEYS[2])
              if existing then return existing end
              local id = redis.call('XADD', KEYS[1], '*', 'seq', ARGV[1], 'activity', ARGV[2])
@@ -106,6 +106,7 @@ export class ActivityStoreService {
             ACTIVITY_RETENTION_MS,
             conversationChannel(conversationId)
         );
+        return `v2:${String(cursor)}`;
     }
 
     /** Save in the legacy ID-based log (retained for migration fixtures and older stored history). */

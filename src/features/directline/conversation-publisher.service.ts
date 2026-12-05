@@ -17,10 +17,9 @@ export class ConversationPublisher {
     ) {}
 
     /** @param seq - the activity's sequence number, or null for typing (not stored). */
-    async publish(conversationId: string, activity: Activity, seq: number | null): Promise<void> {
+    async publish(conversationId: string, activity: Activity, seq: number | null): Promise<string | undefined> {
         if (seq !== null) {
-            await this.activityStore.saveAndPublish(conversationId, seq, activity);
-            return;
+            return this.activityStore.saveAndPublish(conversationId, seq, activity);
         }
         const message: ConversationMessage = { seq, activity };
         await this.redis.publish(conversationChannel(conversationId), JSON.stringify(message));

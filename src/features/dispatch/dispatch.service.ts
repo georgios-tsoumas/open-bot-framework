@@ -19,8 +19,10 @@ import { positiveInteger } from '../directline/socket-limits';
 import { BotDeliveryException } from './bot-delivery.exception';
 import { dispatchKafka } from './kafka-config';
 import { DispatchHealthService } from './dispatch-health.service';
+import { AdaptiveDelivery } from './adaptive-delivery';
 
 export interface DispatchData {
+    botConnectionId?: string;
     conversationId: string;
     activity: Activity;
     seq: number | null;
@@ -46,6 +48,7 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
     readonly groupId: string;
     private readonly producer: Producer;
     readonly prefix: string;
+    readonly adaptive: AdaptiveDelivery;
     readonly partitions: number;
     readonly maxPending: number;
     readonly maxAgeMs: number;
@@ -81,6 +84,7 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
         @Optional() @Inject(REDIS_SUBSCRIBER) private readonly subscriber?: Redis
     ) {
         this.prefix = config.get<string>('DISPATCH_PREFIX') || 'obf-v2-kafka';
+        this.adaptive = new AdaptiveDelivery(redis, config, this.prefix);
         this.topic = config.getOrThrow<string>('KAFKA_DISPATCH_TOPIC');
         this.groupId = config.get<string>('KAFKA_DISPATCH_GROUP') || `${this.topic}-workers`;
         this.partitions = positiveInteger(config, 'KAFKA_DISPATCH_PARTITIONS', 32);

@@ -64,4 +64,12 @@ integration('shared endpoint admission with real Redis', () => {
         const a = new EndpointDispatchLimiter(offline, config(10), prefix);
         await expect(a.acquire(endpoint)).rejects.toThrow();
     });
+    it('bypasses the legacy static rate in adaptive mode but retains explicit overload cooldown', async () => {
+        const limiter = new EndpointDispatchLimiter(redis, config(1), prefix);
+        expect(await limiter.acquire(endpoint)).toBe(0);
+        expect(await limiter.acquire(endpoint)).toBeGreaterThan(0);
+        expect(await limiter.acquire(endpoint, true)).toBe(0);
+        await limiter.feedback(endpoint, 503, '1');
+        expect(await limiter.acquire(endpoint, true)).toBeGreaterThan(800);
+    });
 });

@@ -35,7 +35,7 @@ export class EndpointDispatchLimiter {
     }
 
     /** Zero grants one permit; a positive result is the earliest useful retry delay, not a reservation. */
-    async acquire(endpoint: string): Promise<number> {
+    async acquire(endpoint: string, bypassStaticRate = false): Promise<number> {
         return Number(
             await this.redis.eval(
                 `local clock = redis.call('TIME'); local now = tonumber(clock[1])*1000 + tonumber(clock[2])/1000;
@@ -53,7 +53,7 @@ export class EndpointDispatchLimiter {
                  return delay`,
                 1,
                 this.key(endpoint),
-                this.rate,
+                bypassStaticRate ? 0 : this.rate,
                 this.burst
             )
         );

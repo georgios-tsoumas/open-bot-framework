@@ -77,7 +77,12 @@ async function main() {
             { provide: 'ATOMIC_OPERATIONS_PROVIDER', useValue: new RedisAtomicOperationsManager(redis) },
             {
                 provide: OpenBotService,
-                useValue: { findByHandleCached: () => ({ endpoint: process.env.TEST_BOT_URL }) }
+                useValue: {
+                    findByHandleCached: () => ({
+                        id: process.env.TEST_BOT_CONNECTION_ID || 'fixture-bot-connection',
+                        endpoint: process.env.TEST_BOT_URL
+                    })
+                }
             },
             { provide: OpenBotSecretService, useValue: { findValidByIdCached: () => ({ id: 'emulated-bot' }) } },
             { provide: WebChatService, useValue: {} },
