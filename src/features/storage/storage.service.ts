@@ -1,15 +1,15 @@
-import { HttpException, HttpStatus, Injectable } from '@nestjs/common';
+import { HttpException, HttpStatus, Injectable, OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Client as MinioClient } from 'minio';
+import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { Activity } from 'botframework-schema';
 import * as crypto from 'crypto';
 import { UploadDto } from 'src/dto/upload.dto';
 
 @Injectable()
-export class StorageService {
+export class StorageService implements OnModuleDestroy {
     private readonly bucket: string;
     private readonly endpoint: string;
-    private readonly client: MinioClient;
+    private readonly client: S3Client;
 
     constructor(private readonly configService: ConfigService) {
         this.endpoint = this.configService.get<string>('STORAGE_ENDPOINT') ?? '';
@@ -25,16 +25,21 @@ export class StorageService {
         const region = this.configService.get<string>('STORAGE_REGION_S3');
         const forcePathStyle = this.configService.get<string>('STORAGE_FORCE_S3_PATH_STYLE');
 
-        const url = new URL(this.endpoint);
-        this.client = new MinioClient({
-            endPoint: url.hostname,
-            port: url.port ? parseInt(url.port) : undefined,
-            useSSL: url.protocol === 'https:',
-            accessKey: this.configService.get<string>('STORAGE_ACCESS_KEY') ?? '',
-            secretKey: this.configService.get<string>('STORAGE_SECRET_KEY') ?? '',
-            ...(region ? { region } : {}),
-            ...(forcePathStyle !== undefined ? { pathStyle: forcePathStyle === 'true' } : {})
+        this.client = new S3Client({
+            endpoint: this.endpoint,
+            region: region || 'us-east-1',
+            credentials: {
+                accessKeyId: this.configService.get<string>('STORAGE_ACCESS_KEY') ?? '',
+                secretAccessKey: this.configService.get<string>('STORAGE_SECRET_KEY') ?? ''
+            },
+            forcePathStyle: forcePathStyle === undefined || forcePathStyle === 'true',
+            // Preserve a raw PutObject body for S3-compatible endpoints.
+            requestChecksumCalculation: 'WHEN_REQUIRED'
         });
+    }
+
+    onModuleDestroy(): void {
+        this.client.destroy();
     }
 
     /**
@@ -63,7 +68,7 @@ export class StorageService {
     }
 
     /**
-     * Save a single file buffer to configured S3-compatible storage using MinIO client.
+     * Save a single file buffer to configured S3-compatible storage.
      *
      * @param file UploadDto containing filename, buffer and mimetype
      * @param conversationId Conversation identifier to include in object key path
@@ -73,9 +78,15 @@ export class StorageService {
         const { filename, buffer, mimetype } = file;
         const key = this.generateObjectKey(filename, conversationId);
 
-        await this.client.putObject(this.bucket, key, buffer, buffer.length, {
-            'Content-Type': mimetype
-        });
+        await this.client.send(
+            new PutObjectCommand({
+                Bucket: this.bucket,
+                Key: key,
+                Body: buffer,
+                ContentLength: buffer.length,
+                ContentType: mimetype
+            })
+        );
 
         const location = `${this.endpoint}/${this.bucket}/${key}`;
         return { location, filename };

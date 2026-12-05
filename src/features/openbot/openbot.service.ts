@@ -4,8 +4,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { OpenBotDto } from 'src/dto/openbot.dto';
 import { PaginatedTransform } from 'src/dto/page.dto';
 import { OpenBot } from 'src/entities/openbot.entity';
-import { FindManyOptions, QueryFailedError } from 'typeorm';
-import { Repository } from 'typeorm/repository/Repository';
+import { FindManyOptions, QueryFailedError, Repository } from 'typeorm';
 import { Cache } from 'cache-manager';
 
 @Injectable()
@@ -30,7 +29,7 @@ export class OpenBotService {
             selectSkip = {
                 take: pageSize,
                 skip: page * pageSize
-            } as FindManyOptions<OpenBot>;
+            };
         }
         return new PaginatedTransform(await this.openBotRepository.findAndCount(selectSkip), page, pageSize, d =>
             d.toDto()

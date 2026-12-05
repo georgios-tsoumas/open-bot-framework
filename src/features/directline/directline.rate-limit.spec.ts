@@ -21,7 +21,9 @@ describe('DirectLine rate limits', () => {
             ]
         }).compile();
         // Same setup as main.ts
-        app = moduleRef.createNestApplication<NestFastifyApplication>(new FastifyAdapter({ trustProxy: 1 }));
+        app = moduleRef.createNestApplication<NestFastifyApplication>(
+            new FastifyAdapter({ trustProxy: (_address, hop) => hop < 1 })
+        );
         await app.register(rateLimit, {
             global: false,
             errorResponseBuilder: () => new HttpException('Too many requests', HttpStatus.TOO_MANY_REQUESTS)
