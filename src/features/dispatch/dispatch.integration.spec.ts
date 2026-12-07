@@ -1,3 +1,5 @@
+import { AdaptiveDelivery, AdaptiveDispatch } from './adaptive-delivery';
+import { AdaptiveModel } from './adaptive-policy';
 import { ConfigService } from '@nestjs/config';
 import { Activity } from 'botframework-schema';
 import { randomUUID } from 'crypto';
@@ -393,5 +395,34 @@ integration('v2 Kafka dispatch with real Redis receipts', () => {
         expect(received).toEqual(items.map(item => item.activity.id));
         expect(peakActive).toBe(1);
         for (const item of items) expect((await dispatch.status(item.activity.id!))?.state).toBe('acknowledged');
+    });
+    it('excludes a sample when its request expires after adaptive admission but before HTTP dispatch', async () => {
+        const controller = new AdaptiveDelivery(
+            redis,
+            new ConfigService({
+                BOT_ADAPTIVE_ENABLED: 'true',
+                BOT_ADAPTIVE_WINDOW_MS: '100',
+                BOT_ADAPTIVE_REPLY_TIMEOUT_MS: '3000'
+            }),
+            dispatch.prefix
+        );
+        Object.assign(dispatch, { adaptive: controller });
+        const acquire = controller.acquire.bind(controller) as (item: AdaptiveDispatch) => Promise<number>;
+        jest.spyOn(controller, 'acquire').mockImplementation(async item => {
+            const delay = await acquire(item);
+            if (!delay) await new Promise(resolve => setTimeout(resolve, 1100));
+            return delay;
+        });
+        await startWorker();
+        const item = data('1');
+        item.deadline = Date.now() + 1000;
+        await dispatch.enqueue(item);
+        await wait(async () => (await dispatch.status(item.activity.id!))?.state === 'expired');
+        await controller.tick();
+        const model = JSON.parse((await redis.get(`${controller.key(item)}:model`))!) as AdaptiveModel;
+        expect(received).toHaveLength(0);
+        expect(model.successes).toBe(0);
+        expect(model.failures).toBe(0);
+        expect(model.skipped).toBe(1);
     });
 });

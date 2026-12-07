@@ -22,6 +22,23 @@ type PeerLoad = {
         endpointRatePerSecond?: number;
         endpointBurst?: number;
         overloadResponses?: number;
+        adaptiveEnabled?: boolean;
+        adaptiveConnections?: Array<{
+            connection: string;
+            rate: number;
+            replyMs: number;
+            updates: number;
+            successes: number;
+            failures: number;
+            skipped: number;
+            cells: number;
+            reason: string;
+            lastHealthyRate?: number;
+            lastHealthyReplyMs?: number;
+        }>;
+        minimumConcurrency?: number;
+        maximumConcurrency?: number;
+        capacityLimited?: boolean;
     };
 };
 const ratio = (value: number, capacity: number | null) => (capacity ? value / capacity : 0);
@@ -202,6 +219,20 @@ export class StackHealthService {
             'obf_bot_endpoint_burst',
             snapshot.roles.worker?.worker?.endpointBurst,
             'Configured shared token-bucket capacity per endpoint, not per pod.'
+        );
+        const worker = snapshot.roles.worker?.worker;
+        gauge('obf_worker_minimum_concurrency', worker?.minimumConcurrency, 'Configured worker-slot floor.');
+        gauge('obf_worker_maximum_concurrency', worker?.maximumConcurrency, 'Configured worker-slot safety ceiling.');
+        gauge('obf_worker_concurrency', worker?.concurrency, 'Current worker-slot allowance.');
+        gauge(
+            'obf_worker_capacity_limited',
+            worker?.capacityLimited === undefined ? undefined : Number(worker.capacityLimited),
+            'Worker growth blocked by local resources or the concurrency ceiling.'
+        );
+        gauge(
+            'obf_bot_adaptive_enabled',
+            worker?.adaptiveEnabled === undefined ? undefined : Number(worker.adaptiveEnabled),
+            'Whether actual-reply adaptive pacing is enabled.'
         );
         const overloads = snapshot.roles.worker?.worker?.overloadResponses;
         if (typeof overloads === 'number' && Number.isFinite(overloads))

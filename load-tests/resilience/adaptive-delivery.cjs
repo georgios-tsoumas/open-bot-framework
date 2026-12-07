@@ -1,0 +1,390 @@
+/* Isolated experiment: real API, gateway, two workers, Redis and Kafka; local
+ * controlled bots only. No production credentials, endpoints, or hbf-bot changes. */
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const http = require('node:http');
+const { fork } = require('node:child_process');
+const { randomUUID } = require('node:crypto');
+const { JwtService } = require('@nestjs/jwt');
+const Redis = require('ioredis');
+const WebSocket = require('ws');
+const { createTestKafka } = require('./test-kafka.cjs');
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const until = async (fn, timeout = 20000) => {
+    const end = Date.now() + timeout;
+    while (!fn()) {
+        assert(Date.now() < end, 'condition timeout');
+        await sleep(10);
+    }
+};
+async function scenario(name, options, output) {
+    const uri = process.env.OBF_TEST_REDIS_URI;
+    assert(uri && ['127.0.0.1', 'localhost'].includes(new URL(uri).hostname), 'Explicit loopback Redis required');
+    const prefix = `obf-adaptive-experiment-${randomUUID()}`,
+        secret = randomUUID();
+    const redis = new Redis(uri),
+        jwt = new JwtService({ secret });
+    const children = [],
+        sockets = [],
+        events = [],
+        snapshots = [],
+        allowed = new Set(),
+        timers = new Set();
+    let kafka,
+        start = 0,
+        active = 0,
+        peak = 0,
+        received = 0,
+        dropped = 0,
+        callbackErrors = 0,
+        finished = false;
+    const arrivals = [];
+    const schedule = (fn, ms) => {
+        const timer = setTimeout(() => {
+            timers.delete(timer);
+            fn();
+        }, ms);
+        timers.add(timer);
+    };
+    const botToken = jwt.sign({ sub: 'emulated-bot' }, { expiresIn: 3600 });
+    const bot = http.createServer(async (req, res) => {
+        if (req.url === '/health') {
+            res.end('ok');
+            return;
+        }
+        if (req.method !== 'POST' || req.url !== '/bot') {
+            res.writeHead(404).end();
+            return;
+        }
+        try {
+            let body = '';
+            for await (const chunk of req) body += chunk;
+            const a = JSON.parse(body);
+            assert(allowed.has(new URL(a.serviceUrl).origin));
+            const now = Date.now(),
+                age = (now - start) / 1000;
+            arrivals.push(now);
+            while (arrivals[0] < now - 1000) arrivals.shift();
+            received++;
+            active++;
+            peak = Math.max(peak, active);
+            const overload = options.kind === 'drop' && age >= 15 && age < 40 && arrivals.length > options.capacity;
+            const shouldDrop = overload && received % 2 === 0;
+            const replyMs =
+                options.kind === 'gradual'
+                    ? options.replyMs + Math.max(0, arrivals.length - options.capacity) * 12
+                    : options.kind === 'slow'
+                      ? options.replyMs + Math.max(0, active - options.capacity) * 90
+                      : options.replyMs;
+            events.push({
+                event: 'received',
+                at: now,
+                id: a.id,
+                active,
+                arrivalRate: arrivals.length,
+                replyMs,
+                shouldDrop
+            });
+            schedule(() => {
+                events.push({ event: 'ack', at: Date.now(), id: a.id });
+                if (!res.destroyed) res.writeHead(200).end('{}');
+            }, options.ackMs);
+            if (shouldDrop) {
+                dropped++;
+                schedule(() => {
+                    active--;
+                }, options.replyMs);
+                return;
+            }
+            schedule(() => {
+                void (async () => {
+                    const result = await fetch(
+                        `${a.serviceUrl}/v3/conversations/${encodeURIComponent(a.conversation.id)}/activities/${encodeURIComponent(a.id)}`,
+                        {
+                            method: 'POST',
+                            headers: { authorization: `Bearer ${botToken}`, 'content-type': 'application/json' },
+                            body: JSON.stringify({
+                                type: 'message',
+                                text: 'Hello from George!',
+                                from: a.recipient,
+                                recipient: a.from,
+                                replyToId: a.id
+                            }),
+                            signal: AbortSignal.timeout(5000)
+                        }
+                    );
+                    const responseBody = await result.text();
+                    if (!result.ok) {
+                        callbackErrors++;
+                        events.push({
+                            event: 'callback-error',
+                            status: result.status,
+                            body: responseBody.slice(0, 500)
+                        });
+                    }
+                    events.push({ event: 'reply', at: Date.now(), id: a.id, status: result.status });
+                })()
+                    .catch(() => {
+                        callbackErrors++;
+                    })
+                    .finally(() => {
+                        active--;
+                    });
+            }, replyMs);
+        } catch (error) {
+            res.writeHead(500).end();
+            callbackErrors++;
+        }
+    });
+    await new Promise(resolve => bot.listen(0, '127.0.0.1', resolve));
+    const endpoint = `http://127.0.0.1:${bot.address().port}/bot`;
+    async function spawn(role, env) {
+        const child = fork(path.join(__dirname, role === 'api' ? 'replica.cjs' : 'v2-role.cjs'), [], {
+            env: { ...process.env, ...env, TEST_ROLE: role },
+            stdio: ['ignore', 'pipe', 'pipe', 'ipc']
+        });
+        children.push(child);
+        const log = fs.createWriteStream(path.join(output, `${name}-${role}-${child.pid}.log`));
+        child.stdout.pipe(log);
+        child.stderr.pipe(log);
+        return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(Error(`${role} startup timeout`)), 30000);
+            child.once('exit', code => {
+                clearTimeout(timer);
+                if (!finished) reject(Error(`${role} exited ${code}`));
+            });
+            child.on('message', value => {
+                if (value.type === 'ready') {
+                    clearTimeout(timer);
+                    resolve(value);
+                }
+            });
+        });
+    }
+    let observer;
+    try {
+        await redis.ping();
+        kafka = await createTestKafka(8);
+        const env = {
+            ...kafka.env,
+            OBF_TEST_REDIS_URI: uri,
+            REDIS_URI: uri,
+            TEST_JWT_SECRET: secret,
+            JWT_SECRET: secret,
+            DISPATCH_PREFIX: prefix,
+            TEST_BOT_URL: endpoint,
+            TEST_BOT_CONNECTION_ID: name,
+            BOT_DISPATCH_MODE: 'queued',
+            DISPATCH_CONCURRENCY: '1',
+            DISPATCH_MAX_CONCURRENCY: '12',
+            DISPATCH_BUFFER_SIZE: '256',
+            DISPATCH_SEND_TIMEOUT_MS: '20000',
+            BOT_HTTP_TIMEOUT_MS: '10000',
+            SHUTDOWN_DRAIN_MS: '0',
+            SOCKET_PORT: '0',
+            JWT_EXPIRATION_SECONDS: '3600',
+            BOT_ADAPTIVE_ENABLED: options.adaptive ? 'true' : 'false',
+            DISPATCH_ELASTIC_ENABLED: options.adaptive ? 'true' : 'false',
+            BOT_ADAPTIVE_INITIAL_RATE: '8',
+            BOT_ADAPTIVE_WINDOW_MS: '1000',
+            BOT_ADAPTIVE_REPLY_TIMEOUT_MS: '1500',
+            BOT_ADAPTIVE_RETENTION_SECONDS: '600',
+            DISPATCH_WORKER_RSS_LIMIT_MB: '384',
+            BOT_DISPATCH_RATE_PER_SECOND: '0'
+        };
+        const gateway = await spawn('gateway', env);
+        const api = await spawn('api', { ...env, TEST_GATEWAY_URL: gateway.wsUrl });
+        allowed.add(api.url);
+        const workers = await Promise.all([spawn('worker', env), spawn('worker', env)]);
+        const clients = await Promise.all(
+            Array.from({ length: 20 }, async () => {
+                const conv = `adaptive-${randomUUID()}`,
+                    token = jwt.sign({ bot: name, site: 'test', conv }, { expiresIn: 3600 });
+                const ws = new WebSocket(`${gateway.wsUrl}/v3/directline/conversations/${conv}/stream?t=${token}`),
+                    replies = new Map();
+                sockets.push(ws);
+                ws.on('error', () => undefined);
+                ws.on('message', raw => {
+                    for (const a of JSON.parse(raw).activities || [])
+                        if (a.replyToId) replies.set(a.replyToId, Date.now());
+                });
+                await new Promise((resolve, reject) => {
+                    ws.once('open', resolve);
+                    ws.once('error', reject);
+                });
+                return { conv, token, replies };
+            })
+        );
+        let polling = false;
+        observer = setInterval(() => {
+            if (polling) return;
+            polling = true;
+            void (async () => {
+                const loads = await Promise.all(
+                    workers.map(async worker => {
+                        const response = await fetch(`${worker.url}/health/load`);
+                        return response.json();
+                    })
+                );
+                const modelKeys = await redis.keys(`${prefix}:adaptive:v1:bot:*:model`);
+                const models = modelKeys.length ? (await redis.mget(...modelKeys)).map(v => JSON.parse(v)) : [];
+                snapshots.push({
+                    at: Date.now(),
+                    seconds: (Date.now() - start) / 1000,
+                    loads,
+                    models,
+                    received,
+                    dropped
+                });
+            })()
+                .catch(error => snapshots.push({ at: Date.now(), error: error.message }))
+                .finally(() => {
+                    polling = false;
+                });
+        }, 500);
+        start = Date.now();
+        const end = start + options.seconds * 1000;
+        let successes = 0,
+            missing = 0,
+            httpErrors = 0,
+            prematureAcks = 0;
+        const rtts = [];
+        await Promise.all(
+            clients.map(async client => {
+                let first = true;
+                while (Date.now() < end) {
+                    const begin = Date.now();
+                    const response = await fetch(`${api.url}/v3/directline/conversations/${client.conv}/activities`, {
+                        method: 'POST',
+                        headers: { authorization: `Bearer ${client.token}`, 'content-type': 'application/json' },
+                        body: JSON.stringify({
+                            type: first ? 'event' : 'message',
+                            name: first ? 'start' : undefined,
+                            text: 'hello',
+                            from: { id: 'test-user' }
+                        }),
+                        signal: AbortSignal.timeout(25000)
+                    });
+                    first = false;
+                    const value = await response.json();
+                    if (!response.ok) {
+                        httpErrors++;
+                        await sleep(50);
+                        continue;
+                    }
+                    assert.deepEqual(Object.keys(value), ['id']);
+                    const ack = events.find(x => x.event === 'ack' && x.id === value.id);
+                    if (!ack || Date.now() < ack.at) prematureAcks++;
+                    const waitEnd = Date.now() + 1800;
+                    while (!client.replies.has(value.id) && Date.now() < waitEnd) await sleep(10);
+                    if (client.replies.has(value.id)) {
+                        successes++;
+                        rtts.push(client.replies.get(value.id) - begin);
+                    } else missing++;
+                }
+            })
+        );
+        await sleep(options.idleSeconds ? options.idleSeconds * 1000 : 2500);
+        clearInterval(observer);
+        await until(() => !polling);
+        const modelKeys = await redis.keys(`${prefix}:adaptive:v1:bot:*:model`);
+        const models = modelKeys.length ? (await redis.mget(...modelKeys)).map(v => JSON.parse(v)) : [];
+        const concurrencies = snapshots
+            .flatMap(s => s.loads || [])
+            .map(x => x.worker?.concurrency)
+            .filter(Number.isFinite);
+        const result = {
+            name,
+            ...options,
+            received,
+            successfulReplies: successes,
+            missingReplies: missing,
+            httpErrors,
+            callbackErrors,
+            prematureAcks,
+            peakSimulatedBotWork: peak,
+            workerMinimum: 1,
+            workerPeak: Math.max(...concurrencies),
+            workerFinal: snapshots.at(-1)?.loads?.map(x => x.worker?.concurrency),
+            finalModels: models,
+            elapsedSeconds: (Date.now() - start) / 1000,
+            events: events.length,
+            samples: snapshots.length
+        };
+        if (callbackErrors || prematureAcks)
+            fs.writeFileSync(
+                path.join(output, `${name}-failed-trace.json`),
+                JSON.stringify({ result, events, snapshots })
+            );
+        if (callbackErrors) console.error(JSON.stringify(events.filter(x => x.event === 'callback-error').slice(0, 2)));
+        assert.equal(callbackErrors, 0);
+        assert.equal(prematureAcks, 0);
+        fs.writeFileSync(path.join(output, `${name}.json`), JSON.stringify(result, null, 2));
+        fs.writeFileSync(path.join(output, `${name}-trace.json`), JSON.stringify({ snapshots, events, rtts }));
+        console.log(JSON.stringify(result));
+        return result;
+    } finally {
+        finished = true;
+        clearInterval(observer);
+        sockets.forEach(s => s.terminate());
+        await Promise.all(
+            children.map(async child => {
+                if (child.exitCode !== null || child.signalCode !== null) return;
+                const exit = new Promise(resolve => child.once('exit', resolve));
+                child.send('stop');
+                const timer = setTimeout(() => child.kill('SIGKILL'), 15000);
+                await exit;
+                clearTimeout(timer);
+            })
+        );
+        timers.forEach(clearTimeout);
+        bot.closeAllConnections();
+        await new Promise(resolve => bot.close(resolve));
+        await kafka?.close();
+        let cursor = '0';
+        do {
+            const [next, keys] = await redis.scan(cursor, 'MATCH', `${prefix}:*`, 'COUNT', 100);
+            cursor = next;
+            if (keys.length) await redis.del(...keys);
+        } while (cursor !== '0');
+        await redis.quit();
+    }
+}
+async function main() {
+    const output = path.resolve(process.argv[2] || '/tmp/obf-adaptive');
+    fs.mkdirSync(output, { recursive: true });
+    const cases = [
+        [
+            'fast-elastic',
+            {
+                kind: 'fast',
+                adaptive: true,
+                replyMs: 40,
+                ackMs: 250,
+                capacity: 100,
+                seconds: Number(process.env.TEST_ADAPTIVE_SECONDS || 45),
+                idleSeconds: 40
+            }
+        ],
+        ['gradual-connection', { kind: 'gradual', adaptive: true, replyMs: 160, ackMs: 5, capacity: 12, seconds: 150 }],
+        ['slow-connection', { kind: 'slow', adaptive: true, replyMs: 160, ackMs: 5, capacity: 3, seconds: 55 }],
+        ['fast-dropped-replies', { kind: 'drop', adaptive: true, replyMs: 30, ackMs: 5, capacity: 9, seconds: 65 }],
+        [
+            'uncontrolled-dropped-replies',
+            { kind: 'drop', adaptive: false, replyMs: 30, ackMs: 5, capacity: 9, seconds: 65 }
+        ]
+    ];
+    const results = [];
+    for (const [name, options] of cases) {
+        if (process.env.TEST_ADAPTIVE_CASE && process.env.TEST_ADAPTIVE_CASE !== name) continue;
+        if (process.env.TEST_ADAPTIVE_SECONDS) options.seconds = Number(process.env.TEST_ADAPTIVE_SECONDS);
+        results.push(await scenario(name, options, output));
+    }
+    assert(results.length);
+    fs.writeFileSync(path.join(output, 'summary.json'), JSON.stringify(results, null, 2));
+}
+main().catch(error => {
+    console.error(error);
+    process.exitCode = 1;
+});

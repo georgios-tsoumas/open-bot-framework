@@ -185,6 +185,7 @@ export class DirectlineConversationService {
                     activity: newActivity,
                     seq,
                     endpoint: targetBot.endpoint,
+                    botConnectionId: targetBot.id || validPayload.bot,
                     queuedAt: Date.now(),
                     fingerprint
                 },
@@ -243,7 +244,14 @@ export class DirectlineConversationService {
         const { activity: newActivity, seq } = await this.createActivity(conversationId, activity);
 
         this.logger.verbose(`Bot replies with type: ${newActivity.type}, text: ${newActivity.text}`);
-        await this.publisher.publish(conversationId, newActivity, seq);
+        const watermark = await this.publisher.publish(conversationId, newActivity, seq);
+        if (seq !== null && this.dispatch?.adaptive?.enabled) {
+            // Only the authenticated bot callback contributes a sample. Echoes,
+            // typing and socket replay cannot masquerade as bot work completing.
+            await this.dispatch.adaptive
+                .observe(conversationId, watermark, newActivity.replyToId)
+                .catch(() => this.logger.warn('Reply latency observation unavailable'));
+        }
         return { id: newActivity.id };
     }
 

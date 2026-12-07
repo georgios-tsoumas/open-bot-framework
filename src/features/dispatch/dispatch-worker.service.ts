@@ -9,6 +9,8 @@ import { conversationChannel } from '../directline/conversation-stream.types';
 import { ConversationScheduler } from './conversation-scheduler';
 import { DispatchHealthService } from './dispatch-health.service';
 import { EndpointDispatchLimiter } from './endpoint-dispatch-limiter';
+import { ElasticWorkers } from './elastic-workers';
+import { monitorEventLoopDelay, performance } from 'perf_hooks';
 
 interface PartitionProgress {
     entries: Array<{ offset: string; done: boolean }>;
@@ -29,6 +31,42 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
     private readonly limiter: EndpointDispatchLimiter;
     private rateLimitedTasks = 0;
     private overloadResponses = 0;
+    private readonly elastic?: ElasticWorkers;
+    private readonly loop = monitorEventLoopDelay({ resolution: 20 });
+    private readonly workerRssLimit: number;
+    private controlTimer?: NodeJS.Timeout;
+    private busyStamp = performance.now();
+    private busyIntegral = 0;
+    private sampleStamp = performance.now();
+    private lastCpu = process.cpuUsage();
+
+    private accountHttp() {
+        const now = performance.now();
+        this.busyIntegral += (now - this.busyStamp) * this.activeBotRequests;
+        this.busyStamp = now;
+    }
+
+    private controlWorkers() {
+        this.accountHttp();
+        const now = performance.now(),
+            elapsed = Math.max(1, now - this.sampleStamp);
+        const cpu = process.cpuUsage(this.lastCpu);
+        this.lastCpu = process.cpuUsage();
+        if (this.elastic) {
+            const state = this.scheduler.snapshot();
+            const pressure =
+                this.loop.percentile(95) / 1e6 > 50 ||
+                process.memoryUsage().rss > this.workerRssLimit ||
+                (cpu.user + cpu.system) / (elapsed * 1000) > 0.85;
+            this.scheduler.resize(
+                this.elastic.update(state.concurrency, state.queuedTasks, this.busyIntegral / elapsed, pressure)
+            );
+        }
+        this.busyIntegral = 0;
+        this.sampleStamp = now;
+        this.loop.reset();
+        void this.dispatch.adaptive.tick().catch(() => this.logger.warn('Adaptive delivery observations unavailable'));
+    }
 
     constructor(
         private readonly dispatch: DispatchService,
@@ -37,18 +75,29 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
     ) {
         this.limiter = new EndpointDispatchLimiter(dispatch.redis, dispatch.config, dispatch.prefix);
         const concurrency = positiveInteger(dispatch.config, 'DISPATCH_CONCURRENCY', 256);
+        const elasticEnabled = String(dispatch.config.get('DISPATCH_ELASTIC_ENABLED') ?? 'false') === 'true';
+        const maximum = elasticEnabled
+            ? positiveInteger(dispatch.config, 'DISPATCH_MAX_CONCURRENCY', Math.max(concurrency, 64))
+            : concurrency;
+        if (elasticEnabled) this.elastic = new ElasticWorkers(concurrency, maximum);
+        this.workerRssLimit = positiveInteger(dispatch.config, 'DISPATCH_WORKER_RSS_LIMIT_MB', 256) * 1024 * 1024;
         this.scheduler = new ConversationScheduler(
             concurrency,
-            Math.max(concurrency, positiveInteger(dispatch.config, 'DISPATCH_BUFFER_SIZE', 1024))
+            Math.max(maximum, positiveInteger(dispatch.config, 'DISPATCH_BUFFER_SIZE', 1024))
         );
         if (this.health)
             this.health.workerLoad = () => ({
                 ...this.scheduler.snapshot(),
                 activeBotRequests: this.activeBotRequests,
                 rateLimitedTasks: this.rateLimitedTasks,
-                endpointRatePerSecond: this.limiter.rate,
-                endpointBurst: this.limiter.burst,
-                overloadResponses: this.overloadResponses
+                endpointRatePerSecond: this.dispatch.adaptive.enabled ? 0 : this.limiter.rate,
+                endpointBurst: this.dispatch.adaptive.enabled ? 1 : this.limiter.burst,
+                overloadResponses: this.overloadResponses,
+                adaptiveEnabled: this.dispatch.adaptive.enabled,
+                adaptiveConnections: this.dispatch.adaptive.snapshot(),
+                minimumConcurrency: concurrency,
+                maximumConcurrency: maximum,
+                capacityLimited: this.elastic?.capacityLimited || false
             });
         this.consumer = dispatch.kafka.consumer({
             groupId: dispatch.groupId,
@@ -92,6 +141,11 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                 if (state.entries[0]?.done) this.commitCompleted(partition, state);
         }, 1000);
         this.commitRetry.unref();
+        if (this.elastic || this.dispatch.adaptive.enabled) {
+            this.loop.enable();
+            this.controlTimer = setInterval(() => this.controlWorkers(), 1000);
+            this.controlTimer.unref();
+        }
     }
 
     private async acceptBatch(payload: EachBatchPayload) {
@@ -230,7 +284,8 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
             let waiting = false;
             try {
                 while (valid() && Date.now() < deadline) {
-                    const delay = await this.limiter.acquire(data.endpoint);
+                    const cooldown = await this.limiter.acquire(data.endpoint, this.dispatch.adaptive.enabled);
+                    const delay = cooldown || (await this.dispatch.adaptive.acquire(data));
                     if (delay === 0) break;
                     if (!waiting) {
                         waiting = true;
@@ -241,20 +296,28 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
             } finally {
                 if (waiting) this.rateLimitedTasks--;
             }
-            if (!valid()) return false;
+            if (!valid()) {
+                await this.dispatch.adaptive.fail(data, true);
+                return false;
+            }
             if (Date.now() >= deadline) {
+                await this.dispatch.adaptive.fail(data, true);
                 await this.finish(record, 'expired');
                 return true;
             }
-            if (!(await redis.set(attemptKey, 'started', 'EX', this.dispatch.retentionSeconds, 'NX')))
+            if (!(await redis.set(attemptKey, 'started', 'EX', this.dispatch.retentionSeconds, 'NX'))) {
+                await this.dispatch.adaptive.fail(data, true);
                 throw new Error('Dispatch attempt changed');
+            }
             await this.dispatch.setStatus(data.activity.id!, 'dispatching');
             if (!valid() || Date.now() >= deadline) {
+                await this.dispatch.adaptive.fail(data, true);
                 await redis.set(attemptKey, 'expired', 'EX', this.dispatch.retentionSeconds);
                 await this.finish(record, 'expired');
                 return true;
             }
             let outcome: DeliveryState = 'uncertain';
+            this.accountHttp();
             this.activeBotRequests++;
             try {
                 await axios.post(data.endpoint, data.activity, {
@@ -283,8 +346,10 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                         this.overloadResponses++;
                 }
             } finally {
+                this.accountHttp();
                 this.activeBotRequests--;
             }
+            if (outcome !== 'acknowledged') await this.dispatch.adaptive.fail(data);
             await redis.set(attemptKey, outcome, 'EX', this.dispatch.retentionSeconds);
             if (outcome === 'acknowledged') await this.echo(record);
             await this.finish(record, outcome);
@@ -339,6 +404,8 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
         this.running = false;
         if (this.health) this.health.consumer = false;
         clearInterval(this.commitRetry);
+        clearInterval(this.controlTimer);
+        this.loop.disable();
         await this.consumer.stop();
         await this.scheduler.drain();
         await Promise.all([...this.progress.values()].map(state => state.commit));

@@ -17,7 +17,7 @@ export class ConversationScheduler {
     pending = 0;
 
     constructor(
-        readonly concurrency: number,
+        public concurrency: number,
         readonly maxPending: number
     ) {}
 
@@ -43,6 +43,14 @@ export class ConversationScheduler {
             if (queue.length === 1 && !this.busy.has(key)) this.ready.push(key);
             this.pump();
         });
+    }
+
+    /** Shrinking never interrupts active work or releases a conversation early. */
+    resize(concurrency: number) {
+        if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > this.maxPending)
+            throw new Error('Invalid scheduler concurrency');
+        this.concurrency = concurrency;
+        this.pump();
     }
 
     private pump() {
