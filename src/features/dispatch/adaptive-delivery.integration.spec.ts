@@ -139,4 +139,38 @@ integration('adaptive actual-reply correlation and distributed learning', () => 
         expect(good.successes).toBe(1);
         expect(good.rate).toBe(100);
     });
+    it('fences old complete cohorts at the Redis decision window across replicas', async () => {
+        const item = data();
+        await a.acquire(item);
+        const base = a.key(item);
+        const time = await redis.time();
+        const window = Math.floor((Number(time[0]) * 1000 + Number(time[1]) / 1000) / 100);
+        for (let offset = 4; offset >= 1; offset--) {
+            const epoch = window - offset;
+            const key = `${base}:cohort:${epoch}`;
+            await redis.set(
+                key,
+                JSON.stringify({
+                    sent: 10,
+                    done: 10,
+                    ok: 10,
+                    failed: 0,
+                    skipped: 0,
+                    latencySum: 5000,
+                    allowanceSum: 1000,
+                    demand: 1,
+                    window: epoch,
+                    windowMs: 100
+                }),
+                'EX',
+                10
+            );
+            await redis.zadd(`${base}:cohorts`, epoch, key);
+        }
+        await Promise.all([a.tick(), b.tick()]);
+        const model = JSON.parse((await redis.get(`${base}:model`))!) as AdaptiveModel;
+        expect(model.rate).toBe(105);
+        expect(model.successes).toBe(40);
+        expect(model.probe!.changedWindow).toBeGreaterThanOrEqual(window);
+    });
 });

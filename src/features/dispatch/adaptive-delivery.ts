@@ -208,7 +208,7 @@ export class AdaptiveDelivery {
                       local raw=redis.call('GET',heads[1]); if not raw then redis.call('ZREM',KEYS[3],heads[1]); return {model} end
                       local c=cjson.decode(raw)
                       if c.window>=math.floor(now/tonumber(ARGV[1])) or c.done<c.sent then return {model} end
-                      return {model,heads[1],raw}`,
+                      return {model,heads[1],raw,tostring(math.floor(now/tonumber(ARGV[1])))}`,
                         3,
                         `${base}:model`,
                         `${base}:pending`,
@@ -219,7 +219,10 @@ export class AdaptiveDelivery {
                     const model = JSON.parse(result[0]) as AdaptiveModel;
                     this.summaries.set(base.slice(-16), model);
                     if (result.length < 3) break;
-                    const next = learnReplySurface(model, JSON.parse(result[2]) as ReplyObservation);
+                    const next = learnReplySurface(model, {
+                        ...(JSON.parse(result[2]) as ReplyObservation),
+                        observedWindow: Number(result[3])
+                    });
                     const won = await this.redis.eval(
                         `
                       if redis.call('GET',KEYS[1])~=ARGV[1] or redis.call('GET',KEYS[2])~=ARGV[2] then return 0 end
@@ -252,7 +255,9 @@ export class AdaptiveDelivery {
             failures: m.failures,
             skipped: m.skipped,
             cells: Object.keys(m.cells).length,
-            reason: m.reason
+            reason: m.reason,
+            lastHealthyRate: m.probe?.healthyRate,
+            lastHealthyReplyMs: m.probe?.healthyReplyMs
         }));
     }
 }

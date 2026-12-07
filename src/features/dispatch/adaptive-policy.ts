@@ -1,6 +1,5 @@
-/** Experimental two-input response surface. The action history is training data,
- * not a third sensor. A cell learns a throughput recommendation from measured
- * reply delay/failure fraction and the rate that produced them. */
+/** Two measured inputs: actual reply delay and failed-reply fraction.
+ * Applied rate and probe history attribute feedback to the action that caused it. */
 export interface SurfaceCell {
     observations: number;
     messages: number;
@@ -9,6 +8,21 @@ export interface SurfaceCell {
     failureFraction: number;
     replyMs: number;
     healthyRate?: number;
+}
+export interface ProbeState {
+    changedWindow: number;
+    healthyRate: number;
+    healthyReplyMs: number;
+    healthyGoodput: number;
+    recentReplyMs: number[];
+    healthyWindows: number;
+    messages: number;
+    durationMs: number;
+    firstHealthyWindow?: number;
+    lastHealthyWindow?: number;
+    latencySum: number;
+    warningRate?: number;
+    settling: number;
 }
 export interface AdaptiveModel {
     rate: number;
@@ -23,6 +37,7 @@ export interface AdaptiveModel {
     cells: Record<string, SurfaceCell>;
     unsafeRate?: number;
     probeCredit?: number;
+    probe?: ProbeState;
 }
 export interface ReplyObservation {
     sent: number;
@@ -34,6 +49,8 @@ export interface ReplyObservation {
     window: number;
     windowMs: number;
     demand?: number;
+    /** Redis current window at decision time, not the old cohort's window. */
+    observedWindow?: number;
 }
 export function initialModel(rate: number): AdaptiveModel {
     return {
@@ -49,12 +66,35 @@ export function initialModel(rate: number): AdaptiveModel {
         cells: {}
     };
 }
+function resetEvidence(p: ProbeState) {
+    p.healthyWindows = 0;
+    p.messages = 0;
+    p.durationMs = 0;
+    p.firstHealthyWindow = undefined;
+    p.lastHealthyWindow = undefined;
+    p.latencySum = 0;
+}
 export function learnReplySurface(model: AdaptiveModel, observation: ReplyObservation): AdaptiveModel {
-    const next: AdaptiveModel = { ...model, cells: { ...model.cells } };
-    const n = observation.ok + observation.failed;
+    const p: ProbeState = model.probe
+        ? { ...model.probe, recentReplyMs: [...model.probe.recentReplyMs] }
+        : {
+              changedWindow: -1,
+              healthyRate: model.rate,
+              healthyReplyMs: model.baselineMs,
+              healthyGoodput: 0,
+              recentReplyMs: [],
+              healthyWindows: 0,
+              messages: 0,
+              durationMs: 0,
+              latencySum: 0,
+              settling: 0
+          };
+    const next: AdaptiveModel = { ...model, cells: { ...model.cells }, probe: p };
     next.skipped += observation.skipped;
     next.lastWindow = observation.window;
+    const n = observation.ok + observation.failed;
     if (!n) {
+        resetEvidence(p);
         next.reason = 'no-classified-outcomes';
         return next;
     }
@@ -62,87 +102,121 @@ export function learnReplySurface(model: AdaptiveModel, observation: ReplyObserv
     const latency = observation.ok ? observation.latencySum / observation.ok : 0;
     const applied = observation.allowanceSum / Math.max(1, observation.sent);
     const achieved = (observation.sent * 1000) / observation.windowMs;
+    const observedWindow = observation.observedWindow ?? observation.window;
     next.successes += observation.ok;
     next.failures += observation.failed;
     next.updates++;
-    // Healthy latency floor adapts down quickly, up slowly. Failed replies never
-    // make an empty/fast successful subset look like a healthy speedup.
-    if (latency && failure === 0) {
-        next.baselineMs = model.baselineMs ? Math.min(model.baselineMs * 1.002, latency) : latency;
-    }
-    const baseline = next.baselineMs || latency || 1;
-    const pressure = latency ? latency / baseline : 1;
-    const trend = model.previousReplyMs && latency ? latency / model.previousReplyMs : 1;
     if (latency) next.previousReplyMs = latency;
-    // Absolute delay bins preserve per-connection habits; failure bins provide
-    // the second surface axis. The table is bounded: 24 delay x 5 failure bins.
-    const delayBin = Math.min(23, Math.max(0, Math.floor(Math.log2(Math.max(1, latency || baseline) / 10 + 1))));
-    const failureBin = failure === 0 ? 0 : failure <= 0.01 ? 1 : failure <= 0.05 ? 2 : failure <= 0.2 ? 3 : 4;
-    const key = `${delayBin}:${failureBin}`;
-    const previous = model.cells[key];
-    const healthy = failure === 0 && pressure <= 1.3 && trend <= 1.2 && observation.skipped === 0;
-    const healthyRate = healthy
-        ? Math.max(previous?.healthyRate || 0, Math.min(applied, achieved))
-        : previous?.healthyRate || 0;
-    let target: number;
-    let reason: string;
-    if (failure > 0) {
-        target = applied * Math.max(0.5, 0.8 * (1 - failure));
-        reason = 'failed-replies';
-    } else if (pressure > 1.3 || trend > 1.2) {
-        target = applied * Math.max(0.5, Math.min(0.9, 1 / Math.max(pressure, trend)));
-        reason = 'reply-delay-increased';
-    } else if (observation.skipped > 0) {
-        target = model.rate;
-        reason = 'incomplete-correlation-hold';
-    } else if (achieved >= applied * 0.75 && (observation.demand || 0) > 0) {
-        target = Math.max(applied * 1.1, healthyRate);
-        reason = latency && trend < 0.9 ? 'reply-delay-recovered' : 'healthy-demand-probe';
-    } else {
-        target = model.rate;
-        reason = 'underfed-hold';
-    }
+    // Closed cohorts from an earlier allowance still record outcomes. They cannot
+    // validate a new probe, including cohorts straddling a rate-change window.
+    const current = observation.window > p.changedWindow && Math.abs(applied / model.rate - 1) <= 0.02;
+    let target = model.rate;
+    let reason = 'awaiting-probe-observations';
     if (failure > 0) {
         next.unsafeRate = Math.min(model.unsafeRate || applied, applied);
-        next.probeCredit = 0;
-    }
-    if (next.unsafeRate) {
-        let boundary = next.unsafeRate * 0.8;
-        if (healthy && !reason.endsWith('-hold') && applied >= boundary * 0.95) {
-            next.probeCredit = (model.probeCredit || 0) + 1;
-            if (next.probeCredit >= 3) {
-                // A learned boundary is revisable: small, spaced probes detect
-                // recovery without re-entering the known failing range every window.
-                boundary *= 1.1;
-                next.unsafeRate = boundary / 0.8;
-                next.probeCredit = 0;
-                reason = 'learned-boundary-probe';
+        target = Math.min(model.rate, applied * Math.max(0.5, 0.8 * (1 - failure)));
+        reason = 'failed-replies';
+        if (target < model.rate) {
+            p.healthyRate = Math.min(p.healthyRate, target);
+            p.healthyGoodput = 0;
+            p.settling = 2;
+        }
+        resetEvidence(p);
+    } else if (current && observation.skipped === 0 && observation.ok > 0) {
+        // A slow observation never raises the latency reference enough to excuse
+        // a continuing climb. Only a small upward drift is allowed per observation.
+        next.baselineMs = model.baselineMs ? Math.min(model.baselineMs * 1.002, latency) : latency;
+        const previous = p.recentReplyMs.at(-1);
+        p.recentReplyMs = [...p.recentReplyMs, latency].slice(-5);
+        const h = p.recentReplyMs;
+        const reference = h.length >= 4 ? (h[0] + h[1]) / 2 : 0;
+        const tail = h.slice(-2);
+        const gradual =
+            reference > 0 &&
+            tail.every(value => value > reference * 1.05) &&
+            (tail[0] + tail[1]) / 2 > reference * 1.08;
+        const elevated = tail.length === 2 && tail.every(value => value > next.baselineMs * 1.15);
+        const rising = !!previous && latency > previous * 1.03 && latency - previous > 2;
+        if (p.settling > 0) {
+            p.settling--;
+            resetEvidence(p);
+            reason = 'settling-after-retreat';
+        } else if (gradual || elevated) {
+            // Return close to the last healthy operating point, not a series of
+            // large multiplicative cuts driven by delayed old observations.
+            target = Math.min(model.rate * 0.95, p.healthyRate);
+            p.warningRate = Math.min(p.warningRate || applied, applied);
+            p.healthyRate = target;
+            p.healthyGoodput = 0;
+            p.settling = 2;
+            resetEvidence(p);
+            reason = gradual ? 'gradual-reply-delay-retreat' : 'sustained-reply-delay-retreat';
+        } else if (rising || latency > next.baselineMs * 1.15) {
+            resetEvidence(p);
+            reason = 'reply-delay-watch';
+        } else if (achieved < applied * 0.75 || !(observation.demand || 0)) {
+            resetEvidence(p);
+            reason = 'underfed-hold';
+        } else {
+            // Account for sparse low-rate cohorts, but do not treat a long idle
+            // period as part of a new probe or reuse pre-idle confirmation.
+            const expectedGap = Math.max(2, Math.ceil(2000 / (model.rate * observation.windowMs)));
+            if (p.lastHealthyWindow !== undefined && observation.window - p.lastHealthyWindow > expectedGap)
+                resetEvidence(p);
+            p.lastHealthyWindow = observation.window;
+            p.healthyWindows++;
+            p.messages += observation.ok;
+            p.firstHealthyWindow ??= observation.window;
+            p.durationMs = (observation.window - p.firstHealthyWindow + 1) * observation.windowMs;
+            p.latencySum += observation.latencySum;
+            const nearDelayBoundary = !!p.warningRate && model.rate >= p.warningRate * 0.9;
+            const nearLossBoundary = !!next.unsafeRate && model.rate >= next.unsafeRate * 0.8 * 0.95;
+            const requiredWindows = nearLossBoundary ? 6 : nearDelayBoundary ? 4 : 2;
+            const goodput = (p.messages * 1000) / p.durationMs;
+            const improved =
+                model.rate <= p.healthyRate || !p.healthyGoodput || goodput > Math.min(p.healthyGoodput, p.healthyRate);
+            if (p.healthyWindows >= requiredWindows && p.messages >= 12 && improved) {
+                p.healthyRate = model.rate;
+                p.healthyReplyMs = p.latencySum / p.messages;
+                p.healthyGoodput = goodput;
+                const step = nearDelayBoundary || nearLossBoundary ? 0.02 : 0.05;
+                target = model.rate * (1 + step);
+                if (next.unsafeRate) {
+                    const boundary = next.unsafeRate * 0.8;
+                    if (nearLossBoundary) next.unsafeRate = Math.max(next.unsafeRate, target / 0.8);
+                    else target = Math.min(target, boundary);
+                }
+                resetEvidence(p);
+                reason = nearDelayBoundary || nearLossBoundary ? 'small-boundary-probe' : 'healthy-throughput-probe';
+            } else {
+                reason = improved ? 'confirming-healthy-rate' : 'awaiting-throughput-gain';
             }
         }
-        if (target > boundary) {
-            target = boundary;
-            if (failure === 0) reason = 'learned-loss-boundary';
-        }
+    } else if (observation.skipped) {
+        resetEvidence(p);
+        reason = 'incomplete-correlation-hold';
     }
-    const recommendation = previous ? previous.recommendedRate * 0.5 + target * 0.5 : target;
+    next.rate = Math.max(0.1, target);
+    if (next.rate !== model.rate) {
+        p.changedWindow = observedWindow;
+        // Keep the delay history across upward probes to see a gradual climb.
+        // After retreat, start a fresh settling history at the lower rate.
+        if (next.rate < model.rate) p.recentReplyMs = [];
+    }
+    const delayBin = Math.min(23, Math.max(0, Math.floor(Math.log2(Math.max(1, latency || next.baselineMs) / 10 + 1))));
+    const failureBin = failure === 0 ? 0 : failure <= 0.01 ? 1 : failure <= 0.05 ? 2 : failure <= 0.2 ? 3 : 4;
+    const key = `${delayBin}:${failureBin}`;
+    const cell = model.cells[key];
+    const qualified = reason === 'healthy-throughput-probe' || reason === 'small-boundary-probe';
     next.cells[key] = {
-        observations: (previous?.observations || 0) + 1,
-        messages: (previous?.messages || 0) + n,
-        recommendedRate: recommendation,
-        achievedRate: previous ? previous.achievedRate * 0.5 + achieved * 0.5 : achieved,
+        observations: (cell?.observations || 0) + 1,
+        messages: (cell?.messages || 0) + n,
+        recommendedRate: cell ? cell.recommendedRate * 0.5 + next.rate * 0.5 : next.rate,
+        achievedRate: cell ? cell.achievedRate * 0.5 + achieved * 0.5 : achieved,
         failureFraction: failure,
         replyMs: latency,
-        healthyRate
+        healthyRate: qualified ? Math.max(cell?.healthyRate || 0, Math.min(applied, achieved)) : cell?.healthyRate || 0
     };
-    // Learned cells influence ordinary recovery/probing. Fresh bad outcomes
-    // immediately override an older optimistic cell; increases are bounded.
-    const bad = failure > 0 || pressure > 1.3 || trend > 1.2;
-    const desired = reason.endsWith('-hold')
-        ? model.rate
-        : bad
-          ? Math.min(model.rate, target)
-          : Math.min(target, recommendation);
-    next.rate = Math.max(0.1, Math.min(model.rate * 1.1, desired));
     next.reason = reason;
     return next;
 }

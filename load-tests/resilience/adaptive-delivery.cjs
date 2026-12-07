@@ -72,9 +72,11 @@ async function scenario(name, options, output) {
             const overload = options.kind === 'drop' && age >= 15 && age < 40 && arrivals.length > options.capacity;
             const shouldDrop = overload && received % 2 === 0;
             const replyMs =
-                options.kind === 'slow'
-                    ? options.replyMs + Math.max(0, active - options.capacity) * 90
-                    : options.replyMs;
+                options.kind === 'gradual'
+                    ? options.replyMs + Math.max(0, arrivals.length - options.capacity) * 12
+                    : options.kind === 'slow'
+                      ? options.replyMs + Math.max(0, active - options.capacity) * 90
+                      : options.replyMs;
             events.push({
                 event: 'received',
                 at: now,
@@ -365,6 +367,7 @@ async function main() {
                 idleSeconds: 40
             }
         ],
+        ['gradual-connection', { kind: 'gradual', adaptive: true, replyMs: 160, ackMs: 5, capacity: 12, seconds: 150 }],
         ['slow-connection', { kind: 'slow', adaptive: true, replyMs: 160, ackMs: 5, capacity: 3, seconds: 55 }],
         ['fast-dropped-replies', { kind: 'drop', adaptive: true, replyMs: 30, ackMs: 5, capacity: 9, seconds: 65 }],
         [
@@ -375,6 +378,7 @@ async function main() {
     const results = [];
     for (const [name, options] of cases) {
         if (process.env.TEST_ADAPTIVE_CASE && process.env.TEST_ADAPTIVE_CASE !== name) continue;
+        if (process.env.TEST_ADAPTIVE_SECONDS) options.seconds = Number(process.env.TEST_ADAPTIVE_SECONDS);
         results.push(await scenario(name, options, output));
     }
     assert(results.length);

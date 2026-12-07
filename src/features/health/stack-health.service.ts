@@ -33,6 +33,8 @@ type PeerLoad = {
             skipped: number;
             cells: number;
             reason: string;
+            lastHealthyRate?: number;
+            lastHealthyReplyMs?: number;
         }>;
         minimumConcurrency?: number;
         maximumConcurrency?: number;
