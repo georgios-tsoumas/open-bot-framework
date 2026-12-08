@@ -13,6 +13,8 @@ import { HealthModule } from './features/health/health.module';
 import { CacheModule } from '@nestjs/cache-manager';
 import { JwtModule } from '@nestjs/jwt';
 import { RedisModule } from './features/redis/redis.module';
+import { LoggerModule } from 'nestjs-pino';
+import { loggerParams } from './logging';
 
 @Module({
     imports: [
@@ -28,6 +30,7 @@ import { RedisModule } from './features/redis/redis.module';
             envFilePath: ['.env.local', '.env'],
             isGlobal: true
         }),
+        LoggerModule.forRoot(loggerParams()),
         RedisModule,
         DirectlineModule,
         JwtModule.registerAsync({

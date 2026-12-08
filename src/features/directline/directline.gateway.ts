@@ -136,7 +136,7 @@ export class DirectLineGateway implements OnModuleInit, BeforeApplicationShutdow
             clearInterval(this.watchdog);
         });
         wss.on('error', (err: Error) => {
-            this.logger.error(`WebSocket error ${err}`);
+            this.logger.error({ err }, `WebSocket error ${err}`);
         });
     }
 
@@ -172,6 +172,8 @@ export class DirectLineGateway implements OnModuleInit, BeforeApplicationShutdow
             const watermark = parsedUrl.searchParams.get('watermark');
             afterSeq = isDeliveryCursor(watermark) ? watermark : isWatermark(watermark) ? Number(watermark) : -1;
         } catch (e: unknown) {
+            // Expired or malformed stream credentials are routine client noise.
+            this.logger.debug(`Web-socket refused: ${e instanceof Error ? e.message : String(e)}`);
             ws.send(JSON.stringify({ error: e instanceof Error ? e.message : String(e) }));
             this.closeSocket(ws, POLICY_VIOLATION);
             return;
@@ -204,6 +206,8 @@ export class DirectLineGateway implements OnModuleInit, BeforeApplicationShutdow
         const replayed = state.replayed;
         const replayTimer = setTimeout(() => {
             this.socketLoad.increment('replayTimeout');
+            // The client reconnects and replays; repeated timeouts point at a slow Redis or reader.
+            this.logger.warn({ obf: { conversation_id: conv } }, 'Replay timed out; closing the socket');
             this.clearQueue(state);
             this.closeSocket(ws, INTERNAL_ERROR);
         }, this.limits.replayTimeoutMs);
@@ -224,7 +228,10 @@ export class DirectLineGateway implements OnModuleInit, BeforeApplicationShutdow
                 state.lastCursor = stored[stored.length - 1].cursor ?? state.lastCursor;
             }
         } catch (e: unknown) {
-            this.logger.error(`Replay failed for conversation ${conv}: ${String(e)}`);
+            this.logger.error(
+                { err: e, obf: { conversation_id: conv } },
+                `Replay failed for conversation ${conv}: ${String(e)}`
+            );
             this.closeSocket(ws, INTERNAL_ERROR);
         } finally {
             clearTimeout(replayTimer);
@@ -253,8 +260,9 @@ export class DirectLineGateway implements OnModuleInit, BeforeApplicationShutdow
         let message: ConversationMessage;
         try {
             message = JSON.parse(raw) as ConversationMessage;
-        } catch {
-            this.logger.warn(`Dropping malformed message on ${channel}`);
+        } catch (err: unknown) {
+            // A bot reply is lost for this live socket, and only a publisher bug can cause it.
+            this.logger.error({ err }, `Dropping malformed message on ${channel}`);
             return;
         }
         if (state.replaying) {
@@ -266,6 +274,10 @@ export class DirectLineGateway implements OnModuleInit, BeforeApplicationShutdow
                 this.reservedBytes + bytes > this.limits.processBytes
             ) {
                 this.socketLoad.increment('replayOverflow');
+                this.logger.warn(
+                    { obf: { conversation_id: channel.slice(CHANNEL_PREFIX.length) } },
+                    'Replay queue overflow; closing the socket'
+                );
                 this.clearQueue(state);
                 this.closeSocket(state.ws, 1013);
                 return;
@@ -311,7 +323,9 @@ export class DirectLineGateway implements OnModuleInit, BeforeApplicationShutdow
         for (const state of this.sockets.values()) this.clearQueue(state);
         this.sockets.clear();
         this.socketLoad.update(this.transports.size);
-        await this.subscriber.unsubscribe().catch((e: unknown) => this.logger.warn(`Unsubscribe failed: ${String(e)}`));
+        await this.subscriber
+            .unsubscribe()
+            .catch((e: unknown) => this.logger.warn({ err: e }, `Unsubscribe failed: ${String(e)}`));
         if (this.wss) await new Promise<void>(resolve => this.wss!.close(() => resolve()));
     }
 
@@ -328,7 +342,7 @@ export class DirectLineGateway implements OnModuleInit, BeforeApplicationShutdow
         try {
             await this.subscriber.unsubscribe(conversationChannel(conv));
         } catch (e: unknown) {
-            this.logger.warn(`Unsubscribe failed for conversation ${conv}: ${String(e)}`);
+            this.logger.warn({ err: e }, `Unsubscribe failed for conversation ${conv}: ${String(e)}`);
         }
     }
 
@@ -399,6 +413,7 @@ export class DirectLineGateway implements OnModuleInit, BeforeApplicationShutdow
             this.reservedBytes + bytes > this.limits.processBytes
         ) {
             this.socketLoad.increment('slowReader');
+            this.logger.debug('Slow reader; closing the socket');
             this.closeSocket(ws, 1013);
             return false;
         }
@@ -413,12 +428,14 @@ export class DirectLineGateway implements OnModuleInit, BeforeApplicationShutdow
                 this.reserve(-bytes);
                 if (error) {
                     this.socketLoad.increment('sendError');
+                    this.logger.debug({ err: error }, 'Socket send failed; closing the socket');
                     this.closeSocket(ws, INTERNAL_ERROR);
                 }
             });
-        } catch {
+        } catch (err: unknown) {
             transport.pendingBytes -= bytes;
             this.reserve(-bytes);
+            this.logger.debug({ err }, 'Socket send failed; closing the socket');
             this.closeSocket(ws, INTERNAL_ERROR);
             return false;
         }
@@ -443,8 +460,9 @@ export class DirectLineGateway implements OnModuleInit, BeforeApplicationShutdow
         ws.on('pong', () => {
             transport.alive = true;
         });
-        ws.on('error', () => {
+        ws.on('error', (err: Error) => {
             this.socketLoad.increment('transportError');
+            this.logger.debug({ err }, 'Socket transport error; closing the socket');
             this.closeSocket(ws, INTERNAL_ERROR);
         });
         ws.once('close', () => {
@@ -469,6 +487,7 @@ export class DirectLineGateway implements OnModuleInit, BeforeApplicationShutdow
             if (ws.readyState !== WebSocket.OPEN) continue;
             if (!transport.alive) {
                 this.socketLoad.increment('heartbeatExpired');
+                this.logger.debug('Socket heartbeat expired; terminating');
                 ws.terminate();
                 continue;
             }
@@ -485,6 +504,7 @@ export class DirectLineGateway implements OnModuleInit, BeforeApplicationShutdow
                 Date.now() - transport.pendingSince > this.limits.sendTimeoutMs
             ) {
                 this.socketLoad.increment('sendTimeout');
+                this.logger.debug('Socket send timed out; closing the socket');
                 this.closeSocket(ws, 1013);
             }
         }

@@ -12,10 +12,18 @@ import { EndpointDispatchLimiter } from './endpoint-dispatch-limiter';
 import { BotDeliveryRetry } from './bot-delivery-retry';
 import { ElasticWorkers } from './elastic-workers';
 import { monitorEventLoopDelay, performance } from 'perf_hooks';
+import apm from '../../apm';
 
 interface PartitionProgress {
     entries: Array<{ offset: string; done: boolean }>;
     commit: Promise<void>;
+}
+/** What is known about a failed delivery when it is reported. */
+interface DeliveryFailure {
+    err?: unknown;
+    status?: number;
+    attempts?: number;
+    detail?: string;
 }
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -69,7 +77,9 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
         this.busyIntegral = 0;
         this.sampleStamp = now;
         this.loop.reset();
-        void this.dispatch.adaptive.tick().catch(() => this.logger.warn('Adaptive delivery observations unavailable'));
+        void this.dispatch.adaptive
+            .tick()
+            .catch((err: unknown) => this.logger.warn({ err }, 'Adaptive delivery observations unavailable'));
     }
 
     constructor(
@@ -133,7 +143,15 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
             this.consumerFailure = event.payload.error;
             if (this.health) this.health.consumer = false;
             this.progress.clear();
-            this.logger.error('Kafka dispatch consumer crashed');
+            this.logger.error(
+                {
+                    err: event.payload.error,
+                    'event.action': 'kafka_consumer_crash',
+                    obf: { group: event.payload.groupId, restart: event.payload.restart }
+                },
+                'Kafka dispatch consumer crashed'
+            );
+            apm.captureError(event.payload.error, { custom: { group: event.payload.groupId } });
         });
         await this.consumer.connect();
         await this.consumer.subscribe({ topics: [this.dispatch.topic], fromBeginning: true });
@@ -184,7 +202,7 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                 try {
                     if (!valid()) return;
                     if (heartbeatError) throw heartbeatError;
-                    if (!message.value) throw new Error('Empty Kafka dispatch record');
+                    if (!message.value) throw this.invalidRecord(batch.partition, message.offset, 'Empty');
                     const record = JSON.parse(message.value.toString()) as DispatchRecord;
                     if (
                         !record.jobId ||
@@ -192,31 +210,33 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                         !record.data.conversationId ||
                         message.key?.toString() !== record.data.conversationId
                     )
-                        throw new Error('Invalid Kafka dispatch envelope');
+                        throw this.invalidRecord(batch.partition, message.offset, 'Invalid');
                     const entry = { offset: message.offset, done: false };
                     state.entries.push(entry);
                     // Advance fetch position, not the committed recovery offset. Completion advances
                     // only the contiguous completed prefix, so fast sessions cannot skip a slow record.
                     resolveOffset(message.offset);
+                    const traceparent = message.headers?.traceparent;
                     void this.scheduler
-                        .submit(record.data.conversationId, async () => {
-                            while (valid()) {
-                                try {
-                                    return await this.process(record, valid);
-                                } catch {
-                                    this.logger.warn('Dispatch receipt unavailable; retaining Kafka offset for retry');
-                                    await sleep(200);
-                                }
-                            }
-                            return false;
-                        })
+                        .submit(record.data.conversationId, () =>
+                            this.deliver(record, valid, Array.isArray(traceparent) ? traceparent[0] : traceparent)
+                        )
                         .then(done => {
                             if (done && valid()) {
                                 entry.done = true;
                                 this.commitCompleted(batch.partition, state);
                             }
                         })
-                        .catch(() => this.logger.error('Dispatch scheduling failed'));
+                        .catch((err: unknown) => {
+                            // The offset stays uncommitted, so the record replays after a rebalance or restart.
+                            this.logger.error(
+                                { err, 'event.action': 'bot_delivery', obf: this.ids(record) },
+                                'Dispatch scheduling failed'
+                            );
+                            apm.captureError(err instanceof Error ? err : new Error('Dispatch scheduling failed'), {
+                                custom: this.ids(record)
+                            });
+                        });
                 } finally {
                     releaseCapacity();
                 }
@@ -237,11 +257,60 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
             try {
                 await this.consumer.commitOffsets([{ topic: this.dispatch.topic, partition, offset }]);
                 state.entries.splice(0, count);
-            } catch {
+            } catch (err: unknown) {
                 // Leave entries in place. A later completion retries; restart replays safely.
-                this.logger.warn('Kafka completion offset not committed');
+                this.logger.warn({ err, obf: { partition, offset } }, 'Kafka completion offset not committed');
             }
         });
+    }
+
+    /** Identifiers that tie a log line or APM error to one activity. */
+    private ids(record: DispatchRecord) {
+        return {
+            conversation_id: record.data.conversationId,
+            activity_id: record.data.activity.id,
+            job_id: record.jobId
+        };
+    }
+
+    /** A record that cannot be parsed stops its partition: KafkaJS retries the batch until it is fixed. */
+    private invalidRecord(partition: number, offset: string, kind: 'Empty' | 'Invalid'): Error {
+        const err = new Error(kind === 'Empty' ? 'Empty Kafka dispatch record' : 'Invalid Kafka dispatch envelope');
+        this.logger.error(
+            { err, 'event.action': 'kafka_invalid_record', obf: { partition, offset } },
+            `${err.message}; the partition is blocked at this offset`
+        );
+        apm.captureError(err, { custom: { partition, offset } });
+        return err;
+    }
+
+    /**
+     * Deliver one record inside its own APM transaction. The transaction continues the trace of the
+     * webchat POST (the agent carries `traceparent` in the Kafka headers), so the POST, the bot call
+     * and their logs and errors are one trace in Kibana.
+     */
+    private async deliver(record: DispatchRecord, valid: () => boolean, traceparent?: Buffer | string) {
+        const transaction = apm.startTransaction('Bot delivery', 'messaging', { childOf: traceparent?.toString() });
+        let warned = false;
+        try {
+            while (valid()) {
+                try {
+                    return await this.process(record, valid);
+                } catch (err: unknown) {
+                    // Redis is unavailable or the conversation lease moved. Say so once per record;
+                    // the loop retries every 200 ms and would otherwise flood the log during an outage.
+                    const fields = { err, 'event.action': 'bot_delivery', obf: this.ids(record) };
+                    const message = 'Dispatch receipt unavailable; retaining Kafka offset for retry';
+                    if (warned) this.logger.debug(fields, message);
+                    else this.logger.warn(fields, message);
+                    warned = true;
+                    await sleep(200);
+                }
+            }
+            return false;
+        } finally {
+            transaction.end();
+        }
     }
 
     private async process(record: DispatchRecord, valid: () => boolean): Promise<boolean> {
@@ -257,7 +326,8 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                 const existing = await redis.get(attemptKey);
                 await this.finish(
                     record,
-                    existing === 'acknowledged' ? 'acknowledged' : existing === 'started' ? 'uncertain' : 'expired'
+                    existing === 'acknowledged' ? 'acknowledged' : existing === 'started' ? 'uncertain' : 'expired',
+                    { detail: 'deadline passed before the activity could be sent' }
                 );
                 return true;
             }
@@ -283,7 +353,7 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
             }
             // Losing Redis receipts must fail closed even if Kafka retained the record.
             if (!(await redis.exists(this.dispatch.receiptKey(jobId)))) {
-                await this.finish(record, 'uncertain');
+                await this.finish(record, 'uncertain', { detail: 'delivery receipt missing from Redis' });
                 return true;
             }
             if (existing) await this.dispatch.adaptive.fail(data);
@@ -292,6 +362,7 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
             let attempts = Number(saved.attempts || (existing ? 1 : 0));
             let nextAttemptAt = Number(saved.nextAttemptAt || (existing ? Date.now() + this.retry.delay(attempts) : 0));
             let outcome: DeliveryState = saved.outcome === 'rejected' ? 'rejected' : 'uncertain';
+            let failure: DeliveryFailure = {};
             if (existing && !saved.attempts) {
                 await redis.multi().hset(retryKey, { attempts, nextAttemptAt }).expire(retryKey, retention).exec();
             }
@@ -356,7 +427,10 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                 if (!claimed) {
                     await this.dispatch.adaptive.fail(data, true);
                     existing = await redis.get(attemptKey);
-                    await this.finish(record, existing === 'acknowledged' ? 'acknowledged' : 'expired');
+                    await this.finish(record, existing === 'acknowledged' ? 'acknowledged' : 'expired', {
+                        attempts,
+                        detail: 'attempt budget or deadline already used by an earlier attempt'
+                    });
                     return true;
                 }
                 attempts = claimed;
@@ -387,6 +461,7 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                         retryAfter = error.response?.headers['retry-after'];
                         if (status) outcome = 'rejected';
                     }
+                    failure = { err: error, status, attempts };
                 } finally {
                     this.accountHttp();
                     this.activeBotRequests--;
@@ -397,6 +472,7 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                 // reset retry budgets, turn an acknowledged send into a retry, or lose Retry-After.
                 // Retain a known response in memory during a Redis outage. Re-entering process()
                 // here could forget a long Retry-After or resend an already acknowledged activity.
+                let unsaved = false;
                 for (;;) {
                     try {
                         const stored = await redis.eval(
@@ -416,8 +492,14 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                         );
                         if (!stored) throw new Error('Dispatch conversation ownership lost');
                         break;
-                    } catch (error) {
+                    } catch (error: unknown) {
                         if (Date.now() >= deadline) throw error;
+                        if (!unsaved)
+                            this.logger.warn(
+                                { err: error, 'event.action': 'bot_delivery', obf: this.ids(record) },
+                                `Bot delivery outcome '${outcome}' not saved to Redis; retrying`
+                            );
+                        unsaved = true;
                         await sleep(Math.min(200, deadline - Date.now()));
                     }
                 }
@@ -425,15 +507,34 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                 if (await this.limiter.feedback(data.endpoint, status, retryAfter)) this.overloadResponses++;
                 if (!retry) {
                     if (outcome === 'acknowledged') await this.echo(record);
-                    await this.finish(record, outcome);
+                    await this.finish(record, outcome, failure);
                     return true;
                 }
+                // A retry is routine under at-least-once delivery; only the final failure is an error.
+                this.logger.log(
+                    {
+                        'event.action': 'bot_delivery_retry',
+                        ...(status ? { 'http.response.status_code': status } : {}),
+                        obf: {
+                            ...this.ids(record),
+                            attempt: attempts,
+                            max_attempts: this.retry.maxAttempts,
+                            retry_in_ms: Math.max(0, nextAttemptAt - Date.now()),
+                            cause: failure.err instanceof Error ? failure.err.message : undefined
+                        }
+                    },
+                    `Bot delivery attempt ${attempts}/${this.retry.maxAttempts} failed; retrying`
+                );
             }
             if (!valid()) return false;
             // Exhaustion/deadline is a visible BotError, never an acknowledgement or a late send.
             outcome = attempts ? outcome : 'expired';
             await redis.set(attemptKey, outcome, 'EX', retention);
-            await this.finish(record, outcome);
+            await this.finish(
+                record,
+                outcome,
+                attempts ? { ...failure, attempts } : { detail: 'deadline passed before the activity could be sent' }
+            );
             return true;
         } finally {
             await redis.eval(
@@ -456,14 +557,20 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
             );
     }
 
-    private async finish(record: DispatchRecord, state: DeliveryState) {
+    /**
+     * Record the final state. A delivery that ends without the bot's acknowledgement breaks the
+     * at-least-once promise, so it is one `error` line and one APM error. Replays of an activity
+     * that already finished stay quiet: the failure is reported once per message.
+     */
+    private async finish(record: DispatchRecord, state: DeliveryState, failure: DeliveryFailure = {}) {
         // A deadline/replayed duplicate must not overwrite an acknowledgement recorded concurrently.
-        await this.dispatch.redis.eval(
+        const [final, prior] = (await this.dispatch.redis.eval(
             `local attempt = redis.call('GET',KEYS[1]); local state = ARGV[1];
              if attempt == 'acknowledged' or attempt == 'rejected' then state = attempt end
+             local prior = redis.call('GET',KEYS[2]);
              redis.call('SET',KEYS[2],cjson.encode({state=state,updatedAt=tonumber(ARGV[2])}),'EX',ARGV[3]);
              redis.call('ZREM',KEYS[3],ARGV[4]);
-             redis.call('PUBLISH',ARGV[6],ARGV[5]); return 1`,
+             redis.call('PUBLISH',ARGV[6],ARGV[5]); return {state, prior or ''}`,
             3,
             this.dispatch.attemptKey(record.jobId),
             this.dispatch.statusKey(record.data.activity.id!),
@@ -474,7 +581,31 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
             record.jobId,
             record.data.activity.id!,
             this.dispatch.completionChannel()
+        )) as [DeliveryState, string];
+        const transaction = apm.currentTransaction;
+        if (transaction) {
+            transaction.result = final;
+            transaction.setOutcome(final === 'acknowledged' ? 'success' : 'failure');
+        }
+        if (final === 'acknowledged') return;
+        const previous = prior ? (JSON.parse(prior) as { state: DeliveryState }).state : undefined;
+        if (previous && previous !== 'queued' && previous !== 'dispatching') return;
+        const message = `Bot delivery failed: ${final}${failure.detail ? ` (${failure.detail})` : ''}`;
+        const obf = { ...this.ids(record), attempts: failure.attempts, max_attempts: this.retry.maxAttempts };
+        this.logger.error(
+            {
+                ...(failure.err instanceof Error ? { err: failure.err } : {}),
+                'event.action': 'bot_delivery',
+                'event.outcome': 'failure',
+                'event.reason': final,
+                ...(failure.status ? { 'http.response.status_code': failure.status } : {}),
+                obf
+            },
+            message
         );
+        apm.captureError(failure.err instanceof Error ? failure.err : new Error(message), {
+            custom: { ...obf, state: final, status: failure.status }
+        });
     }
 
     healthy() {

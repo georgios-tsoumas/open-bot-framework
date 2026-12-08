@@ -1,5 +1,6 @@
 import { AdaptiveDelivery, AdaptiveDispatch } from './adaptive-delivery';
 import { AdaptiveModel } from './adaptive-policy';
+import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Activity } from 'botframework-schema';
 import { randomUUID } from 'crypto';
@@ -546,5 +547,57 @@ integration('v2 Kafka dispatch with real Redis receipts', () => {
         expect(model.successes).toBe(0);
         expect(model.failures).toBe(0);
         expect(model.skipped).toBe(1);
+    });
+
+    describe('failure reporting', () => {
+        let info: jest.SpyInstance<unknown, unknown[]>;
+        let error: jest.SpyInstance<unknown, unknown[]>;
+        const lines = (spy: jest.SpyInstance<unknown, unknown[]>, action: string) =>
+            spy.mock.calls.filter(
+                ([fields]) => (fields as Record<string, unknown> | undefined)?.['event.action'] === action
+            );
+
+        beforeEach(() => {
+            info = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+            error = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+        });
+        afterEach(() => jest.restoreAllMocks());
+
+        it('logs each retry at info and the exhausted delivery once as an error', async () => {
+            botStatus = 502;
+            await startWorker();
+            const item = data('1');
+            await expect(dispatch.sendAndWait(item)).rejects.toMatchObject({ status: 502, reason: 'rejected' });
+            await wait(() => lines(error, 'bot_delivery').length > 0);
+            expect(lines(info, 'bot_delivery_retry')).toHaveLength(3);
+            expect(lines(error, 'bot_delivery')).toHaveLength(1);
+            expect(lines(error, 'bot_delivery')[0][0]).toMatchObject({
+                'event.outcome': 'failure',
+                'event.reason': 'rejected',
+                'http.response.status_code': 502,
+                obf: { conversation_id: item.conversationId, activity_id: item.activity.id, attempts: 4 }
+            });
+        });
+
+        it('keeps a delivery that succeeds after a retry out of the error log', async () => {
+            await startWorker();
+            const item = data('1');
+            responses.set(item.activity.id!, [{ status: 502 }, { status: 200 }]);
+            await expect(dispatch.sendAndWait(item)).resolves.toEqual({ id: item.activity.id });
+            expect(lines(info, 'bot_delivery_retry')).toHaveLength(1);
+            expect(lines(error, 'bot_delivery')).toHaveLength(0);
+        });
+
+        it('reports an activity that expired in the queue without being sent', async () => {
+            const item = data('1');
+            item.deadline = Date.now() + 200;
+            await dispatch.enqueue(item);
+            await new Promise(resolve => setTimeout(resolve, 300));
+            await startWorker();
+            await wait(() => lines(error, 'bot_delivery').length > 0);
+            expect(received).toHaveLength(0);
+            expect(lines(error, 'bot_delivery')).toHaveLength(1);
+            expect(lines(error, 'bot_delivery')[0][0]).toMatchObject({ 'event.reason': 'expired' });
+        });
     });
 });

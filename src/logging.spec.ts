@@ -2,7 +2,8 @@ import { ConsoleLogger, Logger, Module } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { ConfigService } from '@nestjs/config';
 import { dispatchKafka } from './features/dispatch/kafka-config';
-import { loggingConfiguration, shouldLog } from './logging';
+import { loggerOptions, loggerParams, loggingConfiguration, redactUrl, shouldLog } from './logging';
+import pino from 'pino';
 
 @Module({})
 class LoggingTestModule {}
@@ -98,5 +99,71 @@ describe('shared logging configuration', () => {
             if (original === undefined) delete process.env.KAFKAJS_LOG_LEVEL;
             else process.env.KAFKAJS_LOG_LEVEL = original;
         }
+    });
+});
+
+describe('ECS logger', () => {
+    type Line = Record<string, unknown> & {
+        message: string;
+        error: { stack_trace: string };
+        req: { url: string; headers: Record<string, string> };
+    };
+    function capture(env: Record<string, string | undefined>) {
+        const lines: Line[] = [];
+        const logger = pino(loggerOptions(env), {
+            write: (text: string) => void lines.push(JSON.parse(text) as Line)
+        });
+        return { logger, lines };
+    }
+
+    it('writes ECS JSON with the service identity shared with APM', () => {
+        const { logger, lines } = capture({ ELASTIC_APM_SERVICE_NODE_NAME: 'pod-1-worker' });
+        logger.error({ err: new Error('boom'), obf: { conversation_id: 'c1' } }, 'Bot delivery failed');
+        expect(lines[0]).toMatchObject({
+            'log.level': 'error',
+            message: 'Bot delivery failed',
+            'service.name': 'open-bot-framework',
+            'service.node.name': 'pod-1-worker',
+            error: { type: 'Error', message: 'boom' },
+            obf: { conversation_id: 'c1' }
+        });
+        expect(lines[0]['@timestamp']).toBeDefined();
+        expect(lines[0]['ecs.version']).toBeDefined();
+        expect(lines[0].error.stack_trace).toContain('boom');
+    });
+
+    it('keeps the LOG_LEVEL / PINO_LOGGER threshold', () => {
+        const { logger, lines } = capture({ PINO_LOGGER: 'warn' });
+        logger.info('hidden');
+        logger.warn('visible');
+        expect(lines.map(line => line.message)).toEqual(['visible']);
+        expect(capture({ LOG_LEVEL: 'silent' }).logger.level).toBe('silent');
+        expect(() => loggerOptions({ LOG_LEVEL: 'infro' })).toThrow(/LOG_LEVEL/);
+    });
+
+    it('redacts DirectLine credentials from logged requests', () => {
+        const { logger, lines } = capture({});
+        logger.info(
+            {
+                req: {
+                    url: '/v3/directline/conversations/c1/stream?watermark=3&t=SECRET',
+                    query: { t: 'SECRET', watermark: '3' },
+                    headers: { authorization: 'Bearer SECRET', cookie: 'sid=SECRET', host: 'obf' }
+                },
+                res: { headers: { 'set-cookie': ['sid=SECRET'] } }
+            },
+            'request'
+        );
+        expect(JSON.stringify(lines[0])).not.toContain('SECRET');
+        expect(lines[0].req.url).toBe('/v3/directline/conversations/c1/stream?watermark=3&t=[REDACTED]');
+        expect(lines[0].req.headers.host).toBe('obf');
+        expect(redactUrl('/a?x=1&t=abc#frag')).toBe('/a?x=1&t=[REDACTED]#frag');
+        expect(redactUrl('/a?tt=1')).toBe('/a?tt=1');
+    });
+
+    it('turns request auto-logging off for nestjs-pino', () => {
+        expect(loggerParams({})).toMatchObject({
+            pinoHttp: { autoLogging: false, quietReqLogger: true, level: 'info' }
+        });
     });
 });

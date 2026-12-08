@@ -24,9 +24,51 @@ The default startup deadline is 60 seconds; drain delay is 5 seconds; total supe
 
 Set `LOG_LEVEL=info` (the code default) for API, worker, gateway and supervisor. Supported thresholds, from most to least verbose, are `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `silent`. Each includes more severe messages; `silent` disables application logger output. Nest `verbose` maps to `trace`, and Nest `log` maps to `info`. Ordinary Nest startup/route `LOG` output is therefore still visible at `info`; use `warn` for a quiet pod that retains warnings and errors. The unfiltered API ASCII banner has been removed.
 
-`PINO_LOGGER=info` is accepted as a scalar-level compatibility alias when `LOG_LEVEL` is unset/empty; this does not install Pino or change Nest's output format. Explicit `LOG_LEVEL` wins. Invalid levels fail startup, rather than silently enabling noisy logging. Startup configuration errors are still written to stderr even with `silent`, and fatal Node/runtime diagnostics are outside application filtering. Changes take effect after restart. Build before running the production launcher: its shared logging configuration is compiled with the application.
+`PINO_LOGGER=info` is accepted as a scalar-level compatibility alias when `LOG_LEVEL` is unset/empty. Explicit `LOG_LEVEL` wins. Invalid levels fail startup, rather than silently enabling noisy logging. A stack or role that cannot start always writes one `fatal` line, even with `silent`, and fatal Node/runtime diagnostics are outside application filtering. Changes take effect after restart. Build before running the production launcher: its shared logging configuration is compiled with the application.
 
 KafkaJS now inherits the shared threshold (previously it was hard-coded to ERROR). For independent Kafka diagnostics, set the native `KAFKAJS_LOG_LEVEL` override to `DEBUG`, `INFO`, `WARN`, `ERROR` or `NOTHING`. `fatal`/`silent` map to Kafka NOTHING unless explicitly overridden, because KafkaJS has no fatal severity. Supervisor lifecycle events are INFO; unexpected child exits and startup/shutdown deadlines are ERROR. IPC lifecycle notifications remain available regardless of log verbosity.
+
+## Log format and Elastic APM
+
+API, worker, gateway and supervisor write one ECS JSON object per line to stdout (nestjs-pino with `@elastic/ecs-pino-format`), in every environment including local. There is no plain-text mode and no startup banner. Request auto-logging is off: OBF logs events and failures, not every HTTP request. The `Authorization` header, cookies and the `t` stream-token query parameter are redacted wherever a request or URL is logged, and message text is never logged. KafkaJS keeps its own JSON lines.
+
+Every line carries `service.name` and `service.node.name`. Custom fields live under `obf` (`obf.conversation_id`, `obf.activity_id`, `obf.job_id`, `obf.attempt`), with ECS `event.action`, `event.outcome`, `event.reason` and `http.response.status_code` where they apply.
+
+The Elastic APM agent is loaded first in all three roles. It starts only when `ELASTIC_APM_SERVER_URL` is set; `ELASTIC_APM_ACTIVE=false` still disables it. The agent reads the process environment before Nest boots, so use real environment variables (Deployment, ConfigMap, Secret). The supervisor loads `.env.local` and `.env` first, so those files work with `npm run start:prod` and `npm run start:local`, but not when a role is started on its own.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `ELASTIC_APM_SERVER_URL` | unset | APM / Integrations Server URL. Unset means the agent is not started |
+| `ELASTIC_APM_SECRET_TOKEN` | unset | APM secret token (or `ELASTIC_APM_API_KEY`). Keep it in a Secret |
+| `ELASTIC_APM_SERVICE_NAME` | `open-bot-framework` | One APM service for the whole stack. Also the `service.name` of every log line |
+| `ELASTIC_APM_SERVICE_NODE_NAME` | pod hostname | Base node name. The supervisor appends the role, so the roles report as `<name>-api`, `<name>-gateway` and `<name>-worker` |
+| `ELASTIC_APM_ENVIRONMENT` | unset | For example `production` |
+| `ELASTIC_APM_ACTIVE` | `true` | `false` disables the agent even when a server URL is set |
+| `ELASTIC_APM_TRANSACTION_IGNORE_URLS` | `/health*` | Health probes are excluded from transactions. Setting this replaces the default |
+| `ELASTIC_APM_TRANSACTION_SAMPLE_RATE` | `1.0` | Lower it in production to cut agent CPU overhead |
+
+Any other [`ELASTIC_APM_*` option](https://www.elastic.co/guide/en/apm/agent/nodejs/current/configuration.html) works the same way.
+
+With the agent running, each log line also carries `trace.id`, `transaction.id` and `span.id`. A user message is one trace: the webchat `POST` in the API, the Kafka send, a `Bot delivery` transaction in the worker (joined through the `traceparent` Kafka header) and the HTTP call to the bot, with their logs and errors attached.
+
+What is reported, and at which level:
+
+| Event | Level | APM error |
+| --- | --- | --- |
+| Delivery ends without the bot's acknowledgement (rejected, uncertain, expired) | `error`, once per message, in the worker | yes |
+| Bot delivery `502` returned to the client | `error` with `event.reason`, in the API | yes |
+| Any other `5xx` | `error` with the underlying cause | yes |
+| `503` sent on purpose to shed load (dispatch or queue at capacity) | `warn` | yes |
+| `503` from a draining pod (every deploy) | `info` | yes |
+| Kafka consumer crash, unparseable record, scheduling failure | `error` | yes |
+| A role or the stack fails to start | `fatal` | yes (roles) |
+| Bot delivery attempt failed and will be retried | `info` | no |
+| Redis unavailable while a record is retried | `warn` once per record, then `debug` | no |
+| Readiness check goes down / recovers | `warn` / `info`, on change only | no |
+| Client-side socket closes, refused stream credentials | `debug` | no |
+| `4xx` responses | `trace` | no |
+
+Retries are routine under at-least-once delivery, so they are not errors. A delivery that finally fails breaks that promise and is always an error.
 
 ### Kafka heartbeat rebalance messages
 

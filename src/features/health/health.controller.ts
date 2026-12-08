@@ -7,6 +7,7 @@ import { DrainStateService } from './drain-state.service';
 import { SocketLoadService } from './socket-load.service';
 import { DispatchHealthService } from '../dispatch/dispatch-health.service';
 import { StackHealthService } from './stack-health.service';
+import { ReadinessLog } from './readiness-log';
 
 const CHECK_TIMEOUT_MS = 1000;
 
@@ -53,6 +54,8 @@ async function probe(check: () => Promise<unknown>): Promise<CheckResult> {
 
 @Controller('health')
 export class HealthController {
+    private readonly readiness = new ReadinessLog();
+
     constructor(
         @Inject(REDIS_CLIENT) private readonly redis: Redis,
         @Inject(REDIS_SUBSCRIBER) private readonly subscriber: Redis,
@@ -93,7 +96,11 @@ export class HealthController {
             return { status: 'draining' };
         }
         const checks = await this.runChecks();
-        if (this.stack?.enabled) Object.assign(checks, await this.stack.peersReady());
+        if (this.stack?.enabled) {
+            const peers = await this.stack.peersReady();
+            this.readiness.record(peers);
+            Object.assign(checks, peers);
+        }
         const healthy = Object.values(checks).every(result => result === 'ok');
         reply.status(healthy ? 200 : 503);
         return { status: healthy ? 'ok' : 'fail', checks };
@@ -164,7 +171,7 @@ export class HealthController {
             probe(() => this.dataSource.query('SELECT 1'))
         ]);
         const subscriber: CheckResult = this.subscriber.status === 'ready' ? 'ok' : 'down';
-        return {
+        const checks = {
             redis,
             subscriber,
             db,
@@ -172,5 +179,8 @@ export class HealthController {
                 ? { dispatch: this.dispatchHealth.ready() ? ('ok' as const) : ('down' as const) }
                 : {})
         };
+        // A draining pod is expected to lose its dependencies; only unplanned changes are logged.
+        if (!this.drainState.isDraining()) this.readiness.record(checks);
+        return checks;
     }
 }

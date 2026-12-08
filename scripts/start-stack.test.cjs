@@ -36,6 +36,7 @@ const server = http.createServer((req, res) => {
     else { const down = draining || process.env.TEST_NEVER_READY; res.statusCode = down ? 503 : 200; res.end(JSON.stringify({status: down ? 'draining' : 'ok'})); }
 });
 server.listen(Number(process.env.PORT), '127.0.0.1');
+if (process.env.TEST_PRINT_NODE_NAME) console.log('node=' + process.env.ELASTIC_APM_SERVICE_NODE_NAME);
 process.on('message', message => { if (message.type === 'obf:drain') draining = true; });
 process.on('SIGTERM', () => { if (!process.env.TEST_IGNORE_TERM) { server.close(); process.disconnect(); } });
 `;
@@ -138,9 +139,9 @@ test('warn suppresses routine supervisor output but preserves child failures and
     assert.equal(f.output(), '');
     process.kill(f.events.find(e => e.event === 'child_started' && e.role === 'worker').pid, 'SIGKILL');
     assert.equal((await f.ended)[0], 1);
-    assert.match(f.output(), /"level":"ERROR"/);
-    assert.match(f.output(), /"event":"child_exit"/);
-    assert.doesNotMatch(f.output(), /"level":"INFO"/);
+    assert.match(f.output(), /"log.level":"error"/);
+    assert.match(f.output(), /"event.action":"child_exit"/);
+    assert.doesNotMatch(f.output(), /"log.level":"info"/);
     assert.equal(f.events.filter(e => e.event === 'child_exit').length, 3);
 });
 test('silent keeps lifecycle IPC and graceful shutdown without log output', async t => {
@@ -156,4 +157,21 @@ test('invalid verbosity fails before starting any roles', async t => {
     assert.equal((await f.ended)[0], 1);
     assert.equal(f.events.filter(e => e.event === 'child_started').length, 0);
     assert.match(f.output(), /LOG_LEVEL/);
+});
+
+test('each role gets its own APM node name and supervisor lines are ECS JSON', async t => {
+    const f = await fixture(t, { TEST_PRINT_NODE_NAME: '1', ELASTIC_APM_SERVICE_NODE_NAME: 'pod-1' });
+    await until(() => f.events.some(e => e.event === 'ready'));
+    await until(() => ['api', 'gateway', 'worker'].every(role => f.output().includes(`node=pod-1-${role}\n`)));
+    await until(() => f.output().includes('"event.action":"ready"'));
+    const line = f
+        .output()
+        .split('\n')
+        .find(text => text.includes('"event.action":"ready"'));
+    const record = JSON.parse(line);
+    assert.equal(record['log.level'], 'info');
+    assert.equal(record['service.name'], 'open-bot-framework');
+    assert.equal(record['service.node.name'], 'pod-1-supervisor');
+    assert.ok(record['@timestamp']);
+    assert.ok(record['ecs.version']);
 });

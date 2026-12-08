@@ -17,6 +17,7 @@ import Redis from 'ioredis';
 import { REDIS_CLIENT, REDIS_SUBSCRIBER } from '../redis/redis.constants';
 import { positiveInteger } from '../directline/socket-limits';
 import { BotDeliveryException } from './bot-delivery.exception';
+import { DispatchDrainingException } from './dispatch-draining.exception';
 import { dispatchKafka } from './kafka-config';
 import { DispatchHealthService } from './dispatch-health.service';
 import { AdaptiveDelivery } from './adaptive-delivery';
@@ -156,7 +157,9 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
         }
         if (this.health) this.health.producer = true;
         this.reconciliation = setInterval(() => {
-            void this.reconcileReservations().catch(() => this.logger.warn('Admission reconciliation unavailable'));
+            void this.reconcileReservations().catch((err: unknown) =>
+                this.logger.warn({ err }, 'Admission reconciliation unavailable')
+            );
             if (this.health && !this.health.producer) void this.probeBroker();
         }, 5000);
         this.reconciliation.unref();
@@ -189,13 +192,13 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
 
     /** A successful Direct Line POST acknowledges bot delivery, never queue admission. */
     async sendAndWait(data: DispatchData, idempotencyKey?: string): Promise<{ id: string }> {
-        if (this.closing || this.draining || this.activeSends >= this.maxPending)
-            throw new ServiceUnavailableException('Bot dispatch at capacity');
+        if (this.closing || this.draining) throw new DispatchDrainingException();
+        if (this.activeSends >= this.maxPending) throw new ServiceUnavailableException('Bot dispatch at capacity');
         this.activeSends++;
         try {
             const deadline = Date.now() + positiveInteger(this.config, 'DISPATCH_SEND_TIMEOUT_MS', 15000);
             const receipt = await this.enqueue({ ...data, deadline }, idempotencyKey);
-            if (this.closing) throw new BotDeliveryException();
+            if (this.closing) throw new BotDeliveryException('shutdown');
             return await new Promise<{ id: string }>((resolve, reject) => {
                 this.waiters.add({
                     id: receipt.id,
@@ -269,7 +272,8 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
                         } else if (state === 'rejected' || state === 'uncertain' || state === 'expired') {
                             this.waiters.delete(waiter);
                             this.dirtyReceipts.delete(waiter.id);
-                            waiter.reject(new BotDeliveryException());
+                            // The worker logged the cause; the filter logs this outcome for the client request.
+                            waiter.reject(new BotDeliveryException(state));
                         } else if (Date.now() >= waiter.deadline) {
                             this.waiters.delete(waiter);
                             this.dirtyReceipts.delete(waiter.id);
@@ -284,15 +288,26 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
                         try {
                             await pipeline.exec();
                         } finally {
-                            expired.forEach(waiter => waiter.reject(new BotDeliveryException()));
+                            // No worker outcome before the deadline: worker down, Kafka lag or a slow bot.
+                            expired.forEach(waiter => waiter.reject(new BotDeliveryException('ack_timeout')));
                         }
                     }
-                } catch {
+                } catch (err: unknown) {
                     // The bot outcome cannot be confirmed: never report success on a Redis failure.
+                    // One line with the cause for the whole batch; each failed request is logged by the filter.
+                    this.logger.error(
+                        {
+                            err,
+                            'event.action': 'bot_delivery',
+                            'event.outcome': 'failure',
+                            obf: { sends: batch.length }
+                        },
+                        'Delivery receipts unavailable; failing waiting sends'
+                    );
                     batch.forEach(waiter => {
                         this.waiters.delete(waiter);
                         this.dirtyReceipts.delete(waiter.id);
-                        waiter.reject(new BotDeliveryException());
+                        waiter.reject(new BotDeliveryException('receipt_store_unavailable'));
                     });
                 }
                 if (this.waiters.size) await this.waitForAcknowledgement(version);
@@ -362,7 +377,10 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
             if (error instanceof ConflictException || error instanceof ServiceUnavailableException) throw error;
             if (this.health) this.health.producer = false;
             // Kafka may have accepted the record even when the producer did not receive its acknowledgement.
-            throw new ServiceUnavailableException('Enqueue outcome unavailable; retry with the same Idempotency-Key');
+            // The cause (Kafka or Redis) travels with the exception so the filter logs it as an error.
+            throw new ServiceUnavailableException('Enqueue outcome unavailable; retry with the same Idempotency-Key', {
+                cause: error
+            });
         }
     }
 
@@ -382,8 +400,9 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
             const metadata = await admin.fetchTopicMetadata({ topics: [this.topic] });
             if (this.health && !this.closing)
                 this.health.producer = metadata.topics[0]?.partitions.length === this.partitions;
-        } catch {
+        } catch (err: unknown) {
             /* Remain unready until the next successful probe. */
+            this.logger.debug({ err }, 'Kafka broker probe failed');
         } finally {
             await admin.disconnect().catch(() => undefined);
             this.probing = false;
@@ -402,7 +421,13 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
     async onModuleDestroy() {
         this.closing = true;
         if (this.health) this.health.producer = false;
-        this.waiters.forEach(waiter => waiter.reject(new BotDeliveryException()));
+        // Drain should have emptied this; anything left is answered with 502 and the client retries.
+        if (this.waiters.size)
+            this.logger.warn(
+                { 'event.action': 'bot_delivery', obf: { sends: this.waiters.size } },
+                'Shutting down with sends still waiting for a bot acknowledgement'
+            );
+        this.waiters.forEach(waiter => waiter.reject(new BotDeliveryException('shutdown')));
         this.waiters.clear();
         this.dirtyReceipts.clear();
         this.wakeAcknowledgements();

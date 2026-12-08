@@ -12,7 +12,7 @@ TypeScript 6 configuration explicitly retains the previous strictness settings, 
 
 The client keeps React 18, upgrades React Router to 7 and Vite to 7, and explicitly retains the previous browser build targets. Both client installation paths are checked because Docker builds the client independently of the root workspace.
 
-The startup banner is restored verbatim from Git history. It prints once in the API process at info/debug/trace, and respects warn/error/fatal/silent settings.
+The startup banner was restored verbatim from Git history in this update. It has since been removed: every role now writes ECS JSON only (see `docs/obf-stack-deployment.md`, "Log format and Elastic APM").
 
 ## S3-compatible uploads
 

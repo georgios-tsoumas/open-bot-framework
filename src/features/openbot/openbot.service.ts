@@ -97,7 +97,14 @@ export class OpenBotService {
                     throw new HttpException('The handle provided already exists', HttpStatus.CONFLICT);
                 }
             }
-            throw new HttpException(`An error prevented this entity from persisting`, HttpStatus.INTERNAL_SERVER_ERROR);
+            // The database error stays out of the response; the filter logs it from `cause`.
+            throw new HttpException(
+                `An error prevented this entity from persisting`,
+                HttpStatus.INTERNAL_SERVER_ERROR,
+                {
+                    cause: e
+                }
+            );
         }
     }
 

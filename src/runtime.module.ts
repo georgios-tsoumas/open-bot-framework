@@ -9,9 +9,14 @@ import { DrainStateService } from './features/health/drain-state.service';
 import { SocketLoadService } from './features/health/socket-load.service';
 import { DispatchHealthService } from './features/dispatch/dispatch-health.service';
 import { ProcessLoadService } from './features/health/process-load.service';
+import { ReadinessLog } from './features/health/readiness-log';
+import { LoggerModule } from 'nestjs-pino';
+import { loggerParams } from './logging';
 
 @Controller('health')
 export class RuntimeHealthController {
+    private readonly readiness = new ReadinessLog();
+
     constructor(
         @Inject(REDIS_CLIENT) private readonly redis: Redis,
         @Inject(REDIS_SUBSCRIBER) private readonly subscriber: Redis,
@@ -29,6 +34,13 @@ export class RuntimeHealthController {
             this.redis.status === 'ready' &&
             this.subscriber.status === 'ready' &&
             (this.dispatchHealth?.ready() ?? true);
+        // A draining role is expected to lose its dependencies; only unplanned changes are logged.
+        if (!this.drain.isDraining())
+            this.readiness.record({
+                redis: this.redis.status === 'ready',
+                subscriber: this.subscriber.status === 'ready',
+                ...(this.dispatchHealth ? { dispatch: this.dispatchHealth.ready() } : {})
+            });
         reply.status(healthy ? 200 : 503);
         return { status: healthy ? 'ok' : 'unavailable' };
     }
@@ -54,6 +66,7 @@ export class RuntimeHealthController {
 @Module({
     imports: [
         ConfigModule.forRoot({ envFilePath: ['.env.local', '.env'], isGlobal: true }),
+        LoggerModule.forRoot(loggerParams()),
         RedisModule,
         JwtModule.registerAsync({
             imports: [ConfigModule],
