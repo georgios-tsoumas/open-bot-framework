@@ -22,7 +22,7 @@ The default startup deadline is 60 seconds; drain delay is 5 seconds; total supe
 
 ## Log verbosity
 
-Set `LOG_LEVEL=info` (the code default) for API, worker, gateway and supervisor. Supported thresholds, from most to least verbose, are `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `silent`. Each includes more severe messages; `silent` disables application logger output. Nest `verbose` maps to `trace`, and Nest `log` maps to `info`. Ordinary Nest startup/route `LOG` output is therefore still visible at `info`; use `warn` for a quiet pod that retains warnings and errors. The unfiltered API ASCII banner has been removed.
+Set `LOG_LEVEL=info` (the code default) for API, worker, gateway and supervisor. Supported thresholds, from most to least verbose, are `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `silent`. Each includes more severe messages; `silent` disables application logger output. Nest `verbose` maps to `trace`, and Nest `log` maps to `info`. Ordinary Nest startup/route `LOG` output is therefore still visible at `info`; use `warn` for a quiet pod that retains warnings and errors. The API prints its original ASCII splash once at startup at `info`, `debug` or `trace`; `warn` and higher (including `silent`) suppress it. Preserve this splash: it is an explicit project requirement.
 
 `PINO_LOGGER=info` is accepted as a scalar-level compatibility alias when `LOG_LEVEL` is unset/empty. Explicit `LOG_LEVEL` wins. Invalid levels fail startup, rather than silently enabling noisy logging. A stack or role that cannot start always writes one `fatal` line, even with `silent`, and fatal Node/runtime diagnostics are outside application filtering. Changes take effect after restart. Build before running the production launcher: its shared logging configuration is compiled with the application.
 
@@ -30,9 +30,9 @@ KafkaJS now inherits the shared threshold (previously it was hard-coded to ERROR
 
 ## Log format and Elastic APM
 
-API, worker, gateway and supervisor write one ECS JSON object per line to stdout (nestjs-pino with `@elastic/ecs-pino-format`), in every environment including local. There is no plain-text mode and no startup banner. Request auto-logging is off: OBF logs events and failures, not every HTTP request. The `Authorization` header, cookies and the `t` stream-token query parameter are redacted wherever a request or URL is logged, and message text is never logged. KafkaJS keeps its own JSON lines.
+API, worker, gateway and supervisor write one ECS JSON object per line to stdout (nestjs-pino with `@elastic/ecs-pino-format`), in every environment including local. The one intentional plain-text exception is the API startup splash described above; ordinary application logs remain ECS JSON. Request auto-logging is off: OBF logs events and failures, not every HTTP request. The `Authorization` header, cookies and the `t` stream-token query parameter are redacted wherever a request or URL is logged, and message text is never logged. KafkaJS keeps its own JSON lines.
 
-Every line carries `service.name` and `service.node.name`. Custom fields live under `obf` (`obf.conversation_id`, `obf.activity_id`, `obf.job_id`, `obf.attempt`), with ECS `event.action`, `event.outcome`, `event.reason` and `http.response.status_code` where they apply.
+Every ECS log line carries `service.name` and `service.node.name`. Custom fields live under `obf` (`obf.conversation_id`, `obf.activity_id`, `obf.job_id`, `obf.attempt`), with ECS `event.action`, `event.outcome`, `event.reason` and `http.response.status_code` where they apply.
 
 The Elastic APM agent is loaded first in all three roles. It starts only when `ELASTIC_APM_SERVER_URL` is set; `ELASTIC_APM_ACTIVE=false` still disables it. The agent reads the process environment before Nest boots, so use real environment variables (Deployment, ConfigMap, Secret). The supervisor loads `.env.local` and `.env` first, so those files work with `npm run start:prod` and `npm run start:local`, but not when a role is started on its own.
 
@@ -40,7 +40,7 @@ The Elastic APM agent is loaded first in all three roles. It starts only when `E
 | --- | --- | --- |
 | `ELASTIC_APM_SERVER_URL` | unset | APM / Integrations Server URL. Unset means the agent is not started |
 | `ELASTIC_APM_SECRET_TOKEN` | unset | APM secret token (or `ELASTIC_APM_API_KEY`). Keep it in a Secret |
-| `ELASTIC_APM_SERVICE_NAME` | `open-bot-framework` | One APM service for the whole stack. Also the `service.name` of every log line |
+| `ELASTIC_APM_SERVICE_NAME` | `open-bot-framework` | One APM service for the whole stack. Also the `service.name` of every ECS log line |
 | `ELASTIC_APM_SERVICE_NODE_NAME` | pod hostname | Base node name. The supervisor appends the role, so the roles report as `<name>-api`, `<name>-gateway` and `<name>-worker` |
 | `ELASTIC_APM_ENVIRONMENT` | unset | For example `production` |
 | `ELASTIC_APM_ACTIVE` | `true` | `false` disables the agent even when a server URL is set |
