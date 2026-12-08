@@ -62,11 +62,12 @@ feedback can extend, but cannot shorten, an existing pause. A later successful
 response does not erase another request's overload feedback. With the rate cap
 enabled, tokens refill only after the cooldown; waiting does not accumulate a burst.
 
-The rejected request still fails with the existing `502 BotError`. OBF does **not**
-automatically resend it. Calls already dispatched cannot be recalled. Other status
-codes and transport errors keep their existing failure behavior; ACK latency is not
-treated as proof of the bot's queue depth. No adaptive capacity estimate or bot
-instrumentation is required or claimed.
+Bot delivery now retries `429`, all `5xx`, and transient connection/reset/timeout
+failures with exponential backoff and equal jitter. See [ordered delivery retries](obf-delivery-retries.md)
+for the attempt budget, deadline and duplicate-delivery policy. Every retry goes
+through the same endpoint cooldown and static/adaptive admission as a first send.
+Permanent failures or exhausted retries still return the existing `502 BotError`.
+Calls already dispatched cannot be recalled.
 
 ## Faster completion acknowledgements
 

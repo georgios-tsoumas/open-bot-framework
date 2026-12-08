@@ -22,6 +22,8 @@ type PeerLoad = {
         endpointRatePerSecond?: number;
         endpointBurst?: number;
         overloadResponses?: number;
+        retryAttempts?: number;
+        retryingTasks?: number;
         adaptiveEnabled?: boolean;
         adaptiveConnections?: Array<{
             connection: string;
@@ -221,6 +223,17 @@ export class StackHealthService {
             'Configured shared token-bucket capacity per endpoint, not per pod.'
         );
         const worker = snapshot.roles.worker?.worker;
+        gauge(
+            'obf_worker_retrying_tasks',
+            worker?.retryingTasks,
+            'Conversation heads currently waiting for retry backoff.'
+        );
+        if (typeof worker?.retryAttempts === 'number' && Number.isFinite(worker.retryAttempts))
+            lines.push(
+                '# HELP obf_bot_delivery_retries_total Additional bot HTTP attempts made by this worker.',
+                '# TYPE obf_bot_delivery_retries_total counter',
+                `obf_bot_delivery_retries_total ${worker.retryAttempts}`
+            );
         gauge('obf_worker_minimum_concurrency', worker?.minimumConcurrency, 'Configured worker-slot floor.');
         gauge('obf_worker_maximum_concurrency', worker?.maximumConcurrency, 'Configured worker-slot safety ceiling.');
         gauge('obf_worker_concurrency', worker?.concurrency, 'Current worker-slot allowance.');

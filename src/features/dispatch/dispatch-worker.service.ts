@@ -9,6 +9,7 @@ import { conversationChannel } from '../directline/conversation-stream.types';
 import { ConversationScheduler } from './conversation-scheduler';
 import { DispatchHealthService } from './dispatch-health.service';
 import { EndpointDispatchLimiter } from './endpoint-dispatch-limiter';
+import { BotDeliveryRetry } from './bot-delivery-retry';
 import { ElasticWorkers } from './elastic-workers';
 import { monitorEventLoopDelay, performance } from 'perf_hooks';
 
@@ -31,6 +32,9 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
     private readonly limiter: EndpointDispatchLimiter;
     private rateLimitedTasks = 0;
     private overloadResponses = 0;
+    private retryAttempts = 0;
+    private retryingTasks = 0;
+    private readonly retry: BotDeliveryRetry;
     private readonly elastic?: ElasticWorkers;
     private readonly loop = monitorEventLoopDelay({ resolution: 20 });
     private readonly workerRssLimit: number;
@@ -73,6 +77,7 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
         private readonly store: ActivityStoreService,
         @Optional() private readonly health?: DispatchHealthService
     ) {
+        this.retry = new BotDeliveryRetry(dispatch.config);
         this.limiter = new EndpointDispatchLimiter(dispatch.redis, dispatch.config, dispatch.prefix);
         const concurrency = positiveInteger(dispatch.config, 'DISPATCH_CONCURRENCY', 256);
         const elasticEnabled = String(dispatch.config.get('DISPATCH_ELASTIC_ENABLED') ?? 'false') === 'true';
@@ -93,6 +98,8 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                 endpointRatePerSecond: this.dispatch.adaptive.enabled ? 0 : this.limiter.rate,
                 endpointBurst: this.dispatch.adaptive.enabled ? 1 : this.limiter.burst,
                 overloadResponses: this.overloadResponses,
+                retryAttempts: this.retryAttempts,
+                retryingTasks: this.retryingTasks,
                 adaptiveEnabled: this.dispatch.adaptive.enabled,
                 adaptiveConnections: this.dispatch.adaptive.snapshot(),
                 minimumConcurrency: concurrency,
@@ -263,13 +270,13 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
         if (!owned) return false;
         try {
             if (!valid()) return false;
-            const existing = await redis.get(attemptKey);
-            if (existing) {
-                // An interrupted external side effect is never automatically repeated.
-                const state =
-                    existing === 'acknowledged' || existing === 'rejected' || existing === 'expired'
-                        ? existing
-                        : 'uncertain';
+            const retryKey = `${attemptKey}:retry`;
+            const retention = this.dispatch.retentionSeconds;
+            let existing = await redis.get(attemptKey);
+            if (existing && existing !== 'started' && existing !== 'retrying') {
+                const state: DeliveryState = ['acknowledged', 'rejected', 'expired', 'uncertain'].includes(existing)
+                    ? (existing as DeliveryState)
+                    : 'uncertain';
                 if (state === 'acknowledged') await this.echo(record);
                 await this.finish(record, state);
                 return true;
@@ -279,79 +286,153 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                 await this.finish(record, 'uncertain');
                 return true;
             }
-            // Hold the conversation owner while waiting, but do not claim an external side effect.
-            // Shutdown/rebalance and the original request deadline still bound admission.
-            let waiting = false;
-            try {
-                while (valid() && Date.now() < deadline) {
-                    const cooldown = await this.limiter.acquire(data.endpoint, this.dispatch.adaptive.enabled);
-                    const delay = cooldown || (await this.dispatch.adaptive.acquire(data));
-                    if (delay === 0) break;
-                    if (!waiting) {
-                        waiting = true;
-                        this.rateLimitedTasks++;
+            if (existing) await this.dispatch.adaptive.fail(data);
+            const saved = await redis.hgetall(retryKey);
+            // Legacy interrupted attempts count against the budget too. The bot need not deduplicate.
+            let attempts = Number(saved.attempts || (existing ? 1 : 0));
+            let nextAttemptAt = Number(saved.nextAttemptAt || (existing ? Date.now() + this.retry.delay(attempts) : 0));
+            let outcome: DeliveryState = saved.outcome === 'rejected' ? 'rejected' : 'uncertain';
+            if (existing && !saved.attempts) {
+                await redis.multi().hset(retryKey, { attempts, nextAttemptAt }).expire(retryKey, retention).exec();
+            }
+            while (valid() && Date.now() < deadline && attempts < this.retry.maxAttempts) {
+                // Keep both the FIFO lane and cross-process conversation owner while backing off.
+                // Every attempt must reacquire rate/adaptive admission, not just the first send.
+                let waiting = false;
+                let backingOff = false;
+                try {
+                    while (valid() && Date.now() < deadline) {
+                        const backoff = Math.max(0, nextAttemptAt - Date.now());
+                        const cooldown =
+                            backoff || (await this.limiter.acquire(data.endpoint, this.dispatch.adaptive.enabled));
+                        const delay = cooldown || (await this.dispatch.adaptive.acquire(data, attempts > 0));
+                        if (delay === 0) break;
+                        if (!waiting) {
+                            waiting = true;
+                            this.rateLimitedTasks++;
+                        }
+                        if (backoff && !backingOff) {
+                            backingOff = true;
+                            this.retryingTasks++;
+                        }
+                        await sleep(Math.max(1, Math.min(delay, 250, deadline - Date.now())));
                     }
-                    await sleep(Math.max(1, Math.min(delay, 250, deadline - Date.now())));
+                } finally {
+                    if (waiting) this.rateLimitedTasks--;
+                    if (backingOff) this.retryingTasks--;
                 }
-            } finally {
-                if (waiting) this.rateLimitedTasks--;
-            }
-            if (!valid()) {
-                await this.dispatch.adaptive.fail(data, true);
-                return false;
-            }
-            if (Date.now() >= deadline) {
-                await this.dispatch.adaptive.fail(data, true);
-                await this.finish(record, 'expired');
-                return true;
-            }
-            if (!(await redis.set(attemptKey, 'started', 'EX', this.dispatch.retentionSeconds, 'NX'))) {
-                await this.dispatch.adaptive.fail(data, true);
-                throw new Error('Dispatch attempt changed');
-            }
-            await this.dispatch.setStatus(data.activity.id!, 'dispatching');
-            if (!valid() || Date.now() >= deadline) {
-                await this.dispatch.adaptive.fail(data, true);
-                await redis.set(attemptKey, 'expired', 'EX', this.dispatch.retentionSeconds);
-                await this.finish(record, 'expired');
-                return true;
-            }
-            let outcome: DeliveryState = 'uncertain';
-            this.accountHttp();
-            this.activeBotRequests++;
-            try {
-                await axios.post(data.endpoint, data.activity, {
-                    timeout: Math.max(
-                        1,
-                        Math.min(
-                            positiveInteger(this.dispatch.config, 'BOT_HTTP_TIMEOUT_MS', 5000),
-                            deadline - Date.now()
-                        )
-                    ),
-                    maxRedirects: 0,
-                    maxContentLength: 1024 * 1024,
-                    headers: { 'Content-Type': 'application/json', 'Idempotency-Key': data.activity.id! }
-                });
-                outcome = 'acknowledged';
-            } catch (error) {
-                if (axios.isAxiosError(error) && error.response?.status) {
-                    outcome = 'rejected';
-                    if (
-                        await this.limiter.feedback(
-                            data.endpoint,
-                            error.response.status,
-                            error.response.headers['retry-after']
-                        )
+                if (!valid() || Date.now() >= deadline) {
+                    await this.dispatch.adaptive.fail(data, true);
+                    break;
+                }
+                const timeout = Math.max(
+                    1,
+                    Math.min(positiveInteger(this.dispatch.config, 'BOT_HTTP_TIMEOUT_MS', 5000), deadline - Date.now())
+                );
+                // Claim and count atomically before HTTP. An interrupted attempt consumes its budget;
+                // replay observes a conservative wait and cannot reset the counter or bypass expiry.
+                const claimed = Number(
+                    await redis.eval(
+                        `if redis.call('GET',KEYS[3]) ~= ARGV[1] then return -1 end
+                     local state=redis.call('GET',KEYS[1]);
+                     if state and state~='started' and state~='retrying' then return 0 end
+                     local count=tonumber(redis.call('HGET',KEYS[2],'attempts') or '0');
+                     if count >= tonumber(ARGV[4]) then return 0 end
+                     count=count+1;
+                     redis.call('HSET',KEYS[2],'attempts',count,'nextAttemptAt',ARGV[3],'outcome','uncertain');
+                     redis.call('EXPIRE',KEYS[2],ARGV[2]);
+                     redis.call('SET',KEYS[1],'started','EX',ARGV[2]); return count`,
+                        3,
+                        attemptKey,
+                        retryKey,
+                        ownerKey,
+                        owner,
+                        retention,
+                        Date.now() + timeout + this.retry.delay(attempts + 1),
+                        this.retry.maxAttempts
                     )
-                        this.overloadResponses++;
+                );
+                if (claimed < 0) throw new Error('Dispatch conversation ownership lost');
+                if (!claimed) {
+                    await this.dispatch.adaptive.fail(data, true);
+                    existing = await redis.get(attemptKey);
+                    await this.finish(record, existing === 'acknowledged' ? 'acknowledged' : 'expired');
+                    return true;
                 }
-            } finally {
+                attempts = claimed;
+                await this.dispatch.setStatus(data.activity.id!, 'dispatching');
+                if (!valid() || Date.now() >= deadline) {
+                    await this.dispatch.adaptive.fail(data, true);
+                    break;
+                }
+                if (attempts > 1) this.retryAttempts++;
+                outcome = 'uncertain';
+                let retryable = false;
+                let status: number | undefined;
+                let retryAfter: unknown;
                 this.accountHttp();
-                this.activeBotRequests--;
+                this.activeBotRequests++;
+                try {
+                    await axios.post(data.endpoint, data.activity, {
+                        timeout: Math.max(1, Math.min(timeout, deadline - Date.now())),
+                        maxRedirects: 0,
+                        maxContentLength: 1024 * 1024,
+                        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': data.activity.id! }
+                    });
+                    outcome = 'acknowledged';
+                } catch (error) {
+                    retryable = this.retry.retryable(error);
+                    if (axios.isAxiosError(error)) {
+                        status = error.response?.status;
+                        retryAfter = error.response?.headers['retry-after'];
+                        if (status) outcome = 'rejected';
+                    }
+                } finally {
+                    this.accountHttp();
+                    this.activeBotRequests--;
+                }
+                const retry = retryable && attempts < this.retry.maxAttempts;
+                nextAttemptAt = Date.now() + this.retry.delay(attempts, retryAfter);
+                // Persist the outcome BEFORE ancillary feedback/echo work. Redis uncertainty cannot
+                // reset retry budgets, turn an acknowledged send into a retry, or lose Retry-After.
+                // Retain a known response in memory during a Redis outage. Re-entering process()
+                // here could forget a long Retry-After or resend an already acknowledged activity.
+                for (;;) {
+                    try {
+                        const stored = await redis.eval(
+                            `if redis.call('GET',KEYS[3]) ~= ARGV[5] then return 0 end
+                             redis.call('SET',KEYS[1],ARGV[1],'EX',ARGV[2]);
+                             redis.call('HSET',KEYS[2],'nextAttemptAt',ARGV[3],'outcome',ARGV[4]);
+                             redis.call('EXPIRE',KEYS[2],ARGV[2]); return 1`,
+                            3,
+                            attemptKey,
+                            retryKey,
+                            ownerKey,
+                            retry ? 'retrying' : outcome,
+                            retention,
+                            nextAttemptAt,
+                            outcome,
+                            owner
+                        );
+                        if (!stored) throw new Error('Dispatch conversation ownership lost');
+                        break;
+                    } catch (error) {
+                        if (Date.now() >= deadline) throw error;
+                        await sleep(Math.min(200, deadline - Date.now()));
+                    }
+                }
+                if (outcome !== 'acknowledged') await this.dispatch.adaptive.fail(data);
+                if (await this.limiter.feedback(data.endpoint, status, retryAfter)) this.overloadResponses++;
+                if (!retry) {
+                    if (outcome === 'acknowledged') await this.echo(record);
+                    await this.finish(record, outcome);
+                    return true;
+                }
             }
-            if (outcome !== 'acknowledged') await this.dispatch.adaptive.fail(data);
-            await redis.set(attemptKey, outcome, 'EX', this.dispatch.retentionSeconds);
-            if (outcome === 'acknowledged') await this.echo(record);
+            if (!valid()) return false;
+            // Exhaustion/deadline is a visible BotError, never an acknowledgement or a late send.
+            outcome = attempts ? outcome : 'expired';
+            await redis.set(attemptKey, outcome, 'EX', retention);
             await this.finish(record, outcome);
             return true;
         } finally {

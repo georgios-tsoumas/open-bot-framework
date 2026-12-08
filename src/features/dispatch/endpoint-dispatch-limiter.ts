@@ -59,7 +59,7 @@ export class EndpointDispatchLimiter {
         );
     }
 
-    /** Only explicit overload responses affect future requests. Never resend the failed activity. */
+    /** Explicit overload responses cool down all sends to the endpoint, including retries. */
     async feedback(endpoint: string, status: number | undefined, retryAfter: unknown): Promise<boolean> {
         if (status !== 429 && status !== 503) return false;
         const delay = Math.max(this.backoffMs, retryAfterMilliseconds(retryAfter));

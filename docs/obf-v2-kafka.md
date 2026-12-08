@@ -20,7 +20,7 @@ Kafka routes a conversation's records to the same partition. A consumer group as
 
 The worker can fetch ahead without committing ahead. Automatic offset commits are disabled. The recovery offset advances only through a contiguous prefix of completed records, so a fast conversation cannot cause an earlier unfinished record to be skipped on restart. Pending work and uncommitted windows are bounded. Group reassignment invalidates queued work from the previous assignment; Kafka replays uncommitted records.
 
-A Redis ownership token guards each conversation across processes, including handover between consumers. Ownership is released only by its holder and has a bounded lease extending beyond the send deadline. A replacement worker cannot simply overlap a still-owned conversation. Stable attempt receipts prevent repeating an HTTP side effect after an ambiguous crash. If the attempt's outcome cannot be established, the client gets a failure, not a fabricated acknowledgement.
+A Redis ownership token guards each conversation across processes, including handover between consumers. Ownership is released only by its holder and has a bounded lease extending beyond the send deadline. A replacement worker cannot simply overlap a still-owned conversation. Durable attempt counts and retry schedules bound at-least-once redelivery; acknowledged and terminal receipts are not resent. A replayed interrupted attempt can be retried if ownership is available and its budget/deadline permit. The bounded ownership lease can outlast the remaining request deadline after an abrupt worker crash, in which case recovery reports failure instead of overlapping the old owner. See [ordered delivery retries](obf-delivery-retries.md).
 
 FIFO refers to the conversation's Kafka log order. It does not impose a new ordering on bot callbacks, which are a separate stream. An HTTP timeout cannot establish whether the bot's own background processing finished; the worker does not claim exactly-once execution inside an external bot.
 
@@ -49,7 +49,10 @@ See the [environment example](../.env.example) and [production profile for 3,000
 | `DISPATCH_BUFFER_SIZE` | 1024 pending worker tasks; never below concurrency; also bounds each partition's uncommitted window |
 | `DISPATCH_MAX_PENDING` | 4096 admitted sends globally; each API also bounds its waiting requests |
 | `DISPATCH_SEND_TIMEOUT_MS` | 15000, includes queue time |
-| `BOT_HTTP_TIMEOUT_MS` | 5000; bounded further by the remaining send deadline |
+| `BOT_HTTP_TIMEOUT_MS` | 5000 per attempt; bounded further by the remaining send deadline |
+| `BOT_DELIVERY_MAX_ATTEMPTS` | 4 total attempts, including the first; 1 disables retries |
+| `BOT_DELIVERY_RETRY_BASE_MS` | 500 initial exponential-backoff ceiling; equal jitter waits 50-100% |
+| `BOT_DELIVERY_RETRY_MAX_MS` | 5000 backoff ceiling; never shortens a valid Retry-After |
 | `DISPATCH_MAX_AGE_MS` | 60000 for internal queued work |
 | `DISPATCH_RETENTION_SECONDS` | 86400 for receipts and attempt markers |
 

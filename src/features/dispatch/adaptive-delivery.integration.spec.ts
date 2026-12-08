@@ -48,6 +48,10 @@ integration('adaptive actual-reply correlation and distributed learning', () => 
     it('shares admission across replicas but separates two connections using the same URL', async () => {
         const item = data();
         expect(await a.acquire(item)).toBe(0);
+        // Freeze refill for this admission fixture: a busy CI runner may otherwise
+        // replenish the 10 ms token between these two Redis round trips.
+        const clock = await redis.time();
+        await redis.hset(`${a.key(item)}:budget`, 'stamp', Number(clock[0]) * 1000 + Number(clock[1]) / 1000 + 60000);
         expect(await b.acquire(data())).toBeGreaterThan(0);
         expect(await b.acquire(data('two'))).toBe(0);
     });
@@ -67,6 +71,20 @@ integration('adaptive actual-reply correlation and distributed learning', () => 
         const restarted = new AdaptiveDelivery(peer, config(), prefix);
         await restarted.tick();
         expect(restarted.snapshot()[0].successes).toBe(1);
+    });
+    it('counts failed attempts but excludes retry reply latency even with an explicit replyToId', async () => {
+        const item = data();
+        expect(await a.acquire(item)).toBe(0);
+        await a.fail(item);
+        await sleep(20);
+        expect(await a.acquire(item, true)).toBe(0);
+        await reply(item);
+        await sleep(110);
+        await a.tick();
+        const model = JSON.parse((await redis.get(`${a.key(item)}:model`))!) as AdaptiveModel;
+        expect(model.failures).toBe(1);
+        expect(model.skipped).toBe(1);
+        expect(model.successes).toBe(0);
     });
     it('counts an absent actual reply as failure even though the HTTP request could have ACKed', async () => {
         const item = data();

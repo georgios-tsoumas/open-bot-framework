@@ -77,7 +77,7 @@ export class AdaptiveDelivery {
         return `${this.key(data)}:request:${hash(data.activity.id!)}`;
     }
 
-    async acquire(data: AdaptiveDispatch): Promise<number> {
+    async acquire(data: AdaptiveDispatch, retried = false): Promise<number> {
         if (!this.enabled || data.activity.type === 'typing') return 0;
         if (!data.activity.id) throw new Error('Adaptive dispatch requires an activity id');
         const base = this.key(data);
@@ -115,7 +115,7 @@ export class AdaptiveDelivery {
               else m.ambiguous=true; ambiguous=true; redis.call('SET',k,cjson.encode(m),'PX',ARGV[5]) end
             end
           end
-          local marker={base=ARGV[2],activity=ARGV[6],started=now,deadline=now+tonumber(ARGV[4]),baseline=baseline,cohort=cohort,correlation=KEYS[4],ttl=tonumber(ARGV[5]),ambiguous=ambiguous}
+          local marker={base=ARGV[2],activity=ARGV[6],started=now,deadline=now+tonumber(ARGV[4]),baseline=baseline,cohort=cohort,correlation=KEYS[4],ttl=tonumber(ARGV[5]),ambiguous=ambiguous,retried=ARGV[8]=='true'}
           redis.call('SET',KEYS[3],cjson.encode(marker),'PX',ARGV[5])
           redis.call('HSET',KEYS[4],ARGV[6],KEYS[3]); redis.call('PEXPIRE',KEYS[4],ARGV[5])
           redis.call('ZADD',ARGV[2]..':pending',now+tonumber(ARGV[4]),KEYS[3]); redis.call('PEXPIRE',ARGV[2]..':pending',ARGV[5])
@@ -133,7 +133,8 @@ export class AdaptiveDelivery {
                 this.replyTimeoutMs,
                 this.retentionMs,
                 data.activity.id,
-                this.maxPending
+                this.maxPending,
+                String(retried)
             )
         );
     }
@@ -153,7 +154,7 @@ export class AdaptiveDelivery {
           if tonumber(ms)<tonumber(oldMs) or (tonumber(ms)==tonumber(oldMs) and tonumber(sequence)<=tonumber(oldSequence)) then return 0 end
           if tonumber(ms)<marker.started then return 0 end
           if tonumber(ms)>marker.deadline then finish(marker,key,'failed',0); return 0 end
-          if ARGV[1]=='' and marker.ambiguous then finish(marker,key,'skipped',0); return 0 end
+          if marker.retried or (ARGV[1]=='' and marker.ambiguous) then finish(marker,key,'skipped',0); return 0 end
           finish(marker,key,'ok',math.max(0,tonumber(ms)-marker.started)); return 1`,
             1,
             this.correlation(conversation),
