@@ -48,6 +48,10 @@ integration('adaptive actual-reply correlation and distributed learning', () => 
     it('shares admission across replicas but separates two connections using the same URL', async () => {
         const item = data();
         expect(await a.acquire(item)).toBe(0);
+        // Freeze refill for this admission fixture: a busy CI runner may otherwise
+        // replenish the 10 ms token between these two Redis round trips.
+        const clock = await redis.time();
+        await redis.hset(`${a.key(item)}:budget`, 'stamp', Number(clock[0]) * 1000 + Number(clock[1]) / 1000 + 60000);
         expect(await b.acquire(data())).toBeGreaterThan(0);
         expect(await b.acquire(data('two'))).toBe(0);
     });
