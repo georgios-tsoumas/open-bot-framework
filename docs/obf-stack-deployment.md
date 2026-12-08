@@ -58,7 +58,8 @@ What is reported, and at which level:
 | Delivery ends without the bot's acknowledgement (rejected, uncertain, expired) | `error`, once per message, in the worker | yes |
 | Bot delivery `502` returned to the client | `error` with `event.reason`, in the API | yes |
 | Any other `5xx` | `error` with the underlying cause | yes |
-| `503` sent on purpose to shed load (at capacity, draining) | `warn` | yes |
+| `503` sent on purpose to shed load (dispatch or queue at capacity) | `warn` | yes |
+| `503` from a draining pod (every deploy) | `info` | yes |
 | Kafka consumer crash, unparseable record, scheduling failure | `error` | yes |
 | A role or the stack fails to start | `fatal` | yes (roles) |
 | Bot delivery attempt failed and will be retried | `info` | no |

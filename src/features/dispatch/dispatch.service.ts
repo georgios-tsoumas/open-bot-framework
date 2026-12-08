@@ -17,6 +17,7 @@ import Redis from 'ioredis';
 import { REDIS_CLIENT, REDIS_SUBSCRIBER } from '../redis/redis.constants';
 import { positiveInteger } from '../directline/socket-limits';
 import { BotDeliveryException } from './bot-delivery.exception';
+import { DispatchDrainingException } from './dispatch-draining.exception';
 import { dispatchKafka } from './kafka-config';
 import { DispatchHealthService } from './dispatch-health.service';
 import { AdaptiveDelivery } from './adaptive-delivery';
@@ -191,8 +192,8 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
 
     /** A successful Direct Line POST acknowledges bot delivery, never queue admission. */
     async sendAndWait(data: DispatchData, idempotencyKey?: string): Promise<{ id: string }> {
-        if (this.closing || this.draining || this.activeSends >= this.maxPending)
-            throw new ServiceUnavailableException('Bot dispatch at capacity');
+        if (this.closing || this.draining) throw new DispatchDrainingException();
+        if (this.activeSends >= this.maxPending) throw new ServiceUnavailableException('Bot dispatch at capacity');
         this.activeSends++;
         try {
             const deadline = Date.now() + positiveInteger(this.config, 'DISPATCH_SEND_TIMEOUT_MS', 15000);

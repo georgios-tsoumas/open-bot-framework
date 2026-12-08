@@ -2,6 +2,7 @@ import { ArgumentsHost, Catch, ExceptionFilter, HttpException, HttpStatus, Logge
 import { FastifyRequest, FastifyReply } from 'fastify';
 import apm from '../apm';
 import { BotDeliveryException } from '../features/dispatch/bot-delivery.exception';
+import { DispatchDrainingException } from '../features/dispatch/dispatch-draining.exception';
 import { redactUrl } from '../logging';
 
 @Catch()
@@ -44,8 +45,9 @@ export class AllExceptionsFilter implements ExceptionFilter {
     }
 
     /**
-     * Log a 5xx once and report it to APM. A 503 thrown on purpose to shed load (no underlying cause)
-     * is a warning: the client can retry. Every other 5xx is an error.
+     * Log a 5xx once and report it to APM. A 503 from a draining pod is expected on every deploy
+     * and is info. A 503 thrown on purpose to shed load (no underlying cause) is a warning: a message
+     * was refused, but the client can retry. Every other 5xx is an error.
      */
     private report(
         exception: unknown,
@@ -65,7 +67,8 @@ export class AllExceptionsFilter implements ExceptionFilter {
             ...fields
         };
         const shedding = status === HttpStatus.SERVICE_UNAVAILABLE.valueOf() && cause === undefined;
-        if (shedding) this.logger.warn(record, message);
+        if (exception instanceof DispatchDrainingException) this.logger.log(record, message);
+        else if (shedding) this.logger.warn(record, message);
         else this.logger.error(record, message);
         apm.captureError(err instanceof Error ? err : new Error(message), {
             custom: { ...fields, 'http.response.status_code': status }
