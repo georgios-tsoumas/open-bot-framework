@@ -1,5 +1,7 @@
 # OBF 2.0 local queued services
 
+> Historical BullMQ experiment. Current Kafka delivery and retry behavior is documented in [ordered bot delivery retries](obf-delivery-retries.md) and [Kafka dispatch](obf-v2-kafka.md).
+
 > Historical BullMQ experiment. The current implementation uses Kafka; use [the Kafka v2 guide](obf-v2-kafka.md) for startup and configuration. This file preserves the earlier experiment and measurements.
 
 OBF 2.0 separates the HTTP API, bot dispatch workers and WebSocket gateways into independent Nest processes. BullMQ 5.81.6 stores bot work in Redis. Existing Redis activity streams retain bot replies for delivery and reconnect replay. The API no longer starts a socket server. The repository version and lockfile are 2.0.0; this is a local implementation, not a published release.

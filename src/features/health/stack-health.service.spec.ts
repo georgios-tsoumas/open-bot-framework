@@ -92,7 +92,9 @@ describe('whole-pod load aggregation', () => {
             rateLimitedTasks: 3,
             endpointRatePerSecond: 10,
             endpointBurst: 1,
-            overloadResponses: 2
+            overloadResponses: 2,
+            retryAttempts: 7,
+            retryingTasks: 2
         });
         const metrics = stack.prometheus(sample);
         expect(metrics).toContain('obf_worker_rate_limited_tasks 3');
@@ -100,6 +102,9 @@ describe('whole-pod load aggregation', () => {
         expect(metrics).toContain('obf_bot_endpoint_burst 1');
         expect(metrics).toContain('# TYPE obf_bot_overload_responses_total counter');
         expect(metrics).toContain('obf_bot_overload_responses_total 2');
+        expect(metrics).toContain('# TYPE obf_bot_delivery_retries_total counter');
+        expect(metrics).toContain('obf_bot_delivery_retries_total 7');
+        expect(metrics).toContain('obf_worker_retrying_tasks 2');
     });
 
     it('does not treat a worker dependency failure as ready', async () => {

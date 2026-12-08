@@ -17,6 +17,8 @@ export class DispatchHealthService {
         endpointRatePerSecond?: number;
         endpointBurst?: number;
         overloadResponses?: number;
+        retryAttempts?: number;
+        retryingTasks?: number;
         adaptiveEnabled?: boolean;
         adaptiveConnections?: Array<{
             connection: string;

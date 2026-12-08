@@ -23,6 +23,7 @@ integration('v2 Kafka dispatch with real Redis receipts', () => {
     let active: number, peakActive: number;
     let delays: Map<string, number>;
     let arrivals: number[], retryAfter: string | undefined;
+    let responses: Map<string, Array<{ status: number; retryAfter?: string; reset?: boolean }>>;
     let prefix: string;
     let admin: Admin, topic: string;
     const wait = async (predicate: () => Promise<boolean> | boolean) => {
@@ -49,6 +50,7 @@ integration('v2 Kafka dispatch with real Redis receipts', () => {
     beforeEach(async () => {
         prefix = `obf-dispatch-test-${randomUUID()}`;
         received = [];
+        responses = new Map();
         arrivals = [];
         retryAfter = undefined;
         ackDelay = 20;
@@ -75,12 +77,14 @@ integration('v2 Kafka dispatch with real Redis receipts', () => {
                 res.once('close', () => {
                     active--;
                 });
-                if (reset) res.destroy();
+                const response = responses.get(id)?.shift();
+                if (reset || response?.reset) res.destroy();
                 else
                     setTimeout(
                         () => {
-                            if (retryAfter) res.setHeader('Retry-After', retryAfter);
-                            res.writeHead(botStatus).end('{}');
+                            const pause = response?.retryAfter ?? retryAfter;
+                            if (pause) res.setHeader('Retry-After', pause);
+                            res.writeHead(response?.status ?? botStatus).end('{}');
                         },
                         delays.get(id) ?? ackDelay
                     );
@@ -128,6 +132,9 @@ integration('v2 Kafka dispatch with real Redis receipts', () => {
                 DISPATCH_MAX_PENDING: '4',
                 DISPATCH_MAX_AGE_MS: '30000',
                 BOT_HTTP_TIMEOUT_MS: '1000',
+                BOT_DELIVERY_MAX_ATTEMPTS: '4',
+                BOT_DELIVERY_RETRY_BASE_MS: '50',
+                BOT_DELIVERY_RETRY_MAX_MS: '200',
                 DISPATCH_SEND_TIMEOUT_MS: '10000'
             }),
             undefined,
@@ -185,13 +192,15 @@ integration('v2 Kafka dispatch with real Redis receipts', () => {
         expect(received).toEqual([]);
         expect(await redis.zcard(dispatch.admissionKey())).toBe(0);
     });
-    it('recovers a pre-existing dispatch claim as uncertain without resending', async () => {
+    it('retries an interrupted dispatch claim using the original activity id', async () => {
         const item = data('0');
         const accepted = await dispatch.enqueue(item);
         await redis.set(dispatch.attemptKey(digest(`${item.conversationId}\n${item.activity.id}`)), 'started');
         await startWorker();
-        await wait(async () => (await dispatch.status(accepted.id))?.state === 'uncertain');
-        expect(received).toEqual([]);
+        await wait(async () => (await dispatch.status(accepted.id))?.state === 'acknowledged');
+        expect(received).toEqual([item.activity.id]);
+        const key = dispatch.attemptKey(digest(`${item.conversationId}\n${item.activity.id}`));
+        expect(await redis.hget(`${key}:retry`, 'attempts')).toBe('2');
     });
 
     it('waits for bot acknowledgement and exposes only the activity ID', async () => {
@@ -253,27 +262,139 @@ integration('v2 Kafka dispatch with real Redis receipts', () => {
         expect(received).toHaveLength(1);
     });
 
-    it('honors Retry-After for later sends without resending the rejected activity', async () => {
-        botStatus = 429;
-        retryAfter = '1';
+    it.each(['seconds', 'date'])(
+        'retries 429 after Retry-After (%s) and returns only the original id',
+        async format => {
+            await startWorker();
+            const item = data('1');
+            const pause = format === 'seconds' ? '1' : new Date(Date.now() + 2200).toUTCString();
+            responses.set(item.activity.id!, [{ status: 429, retryAfter: pause }, { status: 200 }]);
+            expect(await dispatch.sendAndWait(item)).toEqual({ id: item.activity.id });
+            expect(received).toEqual([item.activity.id, item.activity.id]);
+            expect(arrivals[1] - arrivals[0]).toBeGreaterThanOrEqual(1000);
+            if (format === 'date') expect(arrivals[1]).toBeGreaterThanOrEqual(Date.parse(pause));
+            expect(await new ActivityStoreService(redis).after(item.conversationId, '-')).toHaveLength(1);
+        }
+    );
+
+    it('retries 502 with backoff, preserves conversation order and lets other conversations progress', async () => {
+        dispatch.config.set('BOT_DELIVERY_RETRY_BASE_MS', '200');
+        dispatch.config.set('BOT_DELIVERY_RETRY_MAX_MS', '1000');
         await startWorker();
-        await expect(dispatch.sendAndWait(data('1', 'overloaded'))).rejects.toMatchObject({ status: 502 });
-        botStatus = 200;
-        retryAfter = undefined;
-        const recovery = data('1', 'recovery');
-        expect(await dispatch.sendAndWait(recovery)).toEqual({ id: recovery.activity.id });
-        expect(received).toHaveLength(2);
-        expect(arrivals[1] - arrivals[0]).toBeGreaterThanOrEqual(1000);
+        const first = data('1', 'A'),
+            second = data('2', 'A'),
+            other = data('1', 'B');
+        responses.set(first.activity.id!, [{ status: 502 }, { status: 502 }, { status: 200 }]);
+        for (const item of [first, second, other]) await dispatch.enqueue(item);
+        await wait(async () => (await redis.zcard(dispatch.admissionKey())) === 0);
+        expect(received.filter(id => id.includes('-A|'))).toEqual([
+            first.activity.id,
+            first.activity.id,
+            first.activity.id,
+            second.activity.id
+        ]);
+        expect(received.indexOf(other.activity.id!)).toBeLessThan(received.lastIndexOf(first.activity.id!));
+        const times = arrivals.filter((_time, i) => received[i] === first.activity.id);
+        expect(times[1] - times[0]).toBeGreaterThanOrEqual(100);
+        expect(times[2] - times[1]).toBeGreaterThanOrEqual(200);
+        for (const item of [first, second, other])
+            expect((await dispatch.status(item.activity.id!))?.state).toBe('acknowledged');
     });
 
-    it.each([400, 401, 429, 500, 503])('maps bot HTTP %i to Direct Line BotError', async status => {
-        botStatus = status;
+    it('recovers a connection reset with a retry instead of losing the message', async () => {
         await startWorker();
-        await expect(dispatch.sendAndWait(data('1'))).rejects.toMatchObject({
-            status: 502,
-            response: { error: { code: 'BotError', message: 'Failed to send activity: bot returned an error' } }
-        });
+        const item = data('1');
+        responses.set(item.activity.id!, [{ status: 200, reset: true }, { status: 200 }]);
+        expect(await dispatch.sendAndWait(item)).toEqual({ id: item.activity.id });
+        expect(received).toEqual([item.activity.id, item.activity.id]);
     });
+
+    it('does not shorten Retry-After to squeeze a retry into the original deadline', async () => {
+        dispatch.config.set('DISPATCH_SEND_TIMEOUT_MS', '400');
+        await startWorker();
+        const item = data('1');
+        responses.set(item.activity.id!, [{ status: 429, retryAfter: '5' }, { status: 200 }]);
+        await expect(dispatch.sendAndWait(item)).rejects.toMatchObject({ status: 502 });
+        await wait(async () => (await redis.zcard(dispatch.admissionKey())) === 0);
+        expect(received).toEqual([item.activity.id]);
+    });
+
+    it('recovers a persisted retry schedule without resetting its budget or next-attempt time', async () => {
+        const item = data('1');
+        await dispatch.enqueue(item);
+        const key = dispatch.attemptKey(digest(`${item.conversationId}\n${item.activity.id}`));
+        const nextAttemptAt = Date.now() + 1800;
+        await redis.set(key, 'retrying', 'EX', 60);
+        await redis.hset(`${key}:retry`, { attempts: 3, nextAttemptAt, outcome: 'rejected' });
+        botStatus = 502;
+        await startWorker();
+        await wait(async () => (await redis.zcard(dispatch.admissionKey())) === 0);
+        expect(received).toEqual([item.activity.id]);
+        expect(arrivals[0]).toBeGreaterThanOrEqual(nextAttemptAt);
+        expect(await redis.hget(`${key}:retry`, 'attempts')).toBe('4');
+        expect((await dispatch.status(item.activity.id!))?.state).toBe('rejected');
+    });
+
+    it('keeps retry order and Retry-After across worker handover', async () => {
+        const firstWorker = await startWorker();
+        const first = data('1'),
+            second = data('2');
+        responses.set(first.activity.id!, [{ status: 429, retryAfter: '5' }, { status: 200 }]);
+        await dispatch.enqueue(first);
+        await dispatch.enqueue(second);
+        await wait(() => received.length === 1);
+        await startWorker();
+        await firstWorker.onModuleDestroy();
+        workers = workers.filter(worker => worker !== firstWorker);
+        await wait(async () => (await redis.zcard(dispatch.admissionKey())) === 0);
+        expect(received).toEqual([first.activity.id, first.activity.id, second.activity.id]);
+        expect(arrivals[1] - arrivals[0]).toBeGreaterThanOrEqual(5000);
+        expect(peakActive).toBe(1);
+        for (const item of [first, second])
+            expect((await dispatch.status(item.activity.id!))?.state).toBe('acknowledged');
+    });
+
+    it('retains a known Retry-After when saving the HTTP outcome temporarily fails', async () => {
+        await startWorker();
+        const evaluate = redis.eval.bind(redis) as (...args: Parameters<Redis['eval']>) => Promise<unknown>;
+        let failures = 0;
+        const spy = jest.spyOn(redis, 'eval').mockImplementation((...args) => {
+            if (String(args[0]).includes("'nextAttemptAt',ARGV[3],'outcome',ARGV[4]") && failures++ < 2)
+                return Promise.reject(new Error('injected receipt outage'));
+            return evaluate(...args);
+        });
+        try {
+            const item = data('1');
+            responses.set(item.activity.id!, [{ status: 429, retryAfter: '1' }, { status: 200 }]);
+            expect(await dispatch.sendAndWait(item)).toEqual({ id: item.activity.id });
+            expect(received).toEqual([item.activity.id, item.activity.id]);
+            expect(arrivals[1] - arrivals[0]).toBeGreaterThanOrEqual(1000);
+            expect(failures).toBeGreaterThanOrEqual(2);
+        } finally {
+            spy.mockRestore();
+        }
+    });
+
+    it('can disable retries with a one-attempt budget', async () => {
+        dispatch.config.set('BOT_DELIVERY_MAX_ATTEMPTS', '1');
+        botStatus = 502;
+        await startWorker();
+        await expect(dispatch.sendAndWait(data('1'))).rejects.toMatchObject({ status: 502 });
+        expect(received).toHaveLength(1);
+    });
+
+    it.each([400, 401, 403, 404, 429, 500, 502, 503, 504, 599])(
+        'maps exhausted/permanent bot HTTP %i to Direct Line BotError',
+        async status => {
+            botStatus = status;
+            await startWorker();
+            await expect(dispatch.sendAndWait(data('1'))).rejects.toMatchObject({
+                status: 502,
+                response: { error: { code: 'BotError', message: 'Failed to send activity: bot returned an error' } }
+            });
+            expect(received).toHaveLength(status === 429 || status >= 500 ? 4 : 1);
+        }
+    );
 
     it.each(['reset', 'timeout'])('maps a bot %s to 502 without echoing failed input', async failure => {
         reset = failure === 'reset';
@@ -283,6 +404,7 @@ integration('v2 Kafka dispatch with real Redis receipts', () => {
         const item = data('1');
         await expect(dispatch.sendAndWait(item)).rejects.toMatchObject({ status: 502 });
         expect(await new ActivityStoreService(redis).after(item.conversationId, '-')).toHaveLength(0);
+        expect(received).toHaveLength(4);
     });
 
     it('does not deliver timed-out queued work after a worker starts', async () => {
