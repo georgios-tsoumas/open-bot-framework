@@ -1,4 +1,4 @@
-import { Injectable, UnauthorizedException } from '@nestjs/common';
+import { HttpException, Injectable, Logger, UnauthorizedException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { OpenBotSecretService } from '../openbotsecret/openbotsecret.service';
 import { AccessTokenResponseDto } from 'src/dto/token.dto';
@@ -12,6 +12,7 @@ const ADMIN_ROLE = 'admin';
 export class AuthorizationService {
     private readonly directLineHost: string;
     private readonly expirationSeconds: number;
+    private readonly logger = new Logger(AuthorizationService.name);
 
     constructor(
         private readonly jwtService: JwtService,
@@ -85,7 +86,14 @@ export class AuthorizationService {
         }
         try {
             await this.openBotSecretService.findValidByIdCached(payload.sub);
-        } catch {
+        } catch (err: unknown) {
+            // A missing or expired credential is a normal 401. Anything else (database, cache) means
+            // valid bot replies are being refused, which would otherwise look like bad tokens.
+            if (!(err instanceof HttpException))
+                this.logger.error(
+                    { err, 'event.action': 'bot_token_check' },
+                    'Bot credential lookup failed; rejecting the bot reply with 401'
+                );
             throw new UnauthorizedException('Not a bot token');
         }
     }

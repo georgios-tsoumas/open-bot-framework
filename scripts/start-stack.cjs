@@ -2,7 +2,10 @@
 const { fork } = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs');
+const os = require('node:os');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+// Roles share one APM service; this name tells api, gateway, worker and the supervisor apart.
+const nodeName = role => `${process.env.ELASTIC_APM_SERVICE_NODE_NAME || os.hostname()}-${role}`;
 
 function configuration({ local = false, root = path.resolve(__dirname, '..') } = {}) {
     // Keep injected values; .env.local takes precedence over .env.
@@ -73,7 +76,9 @@ function configuration({ local = false, root = path.resolve(__dirname, '..') } =
 
 function launchStack(options) {
     const config = configuration(options);
-    const { shouldLog } = require('../dist/src/logging.js');
+    const { createLogger } = require('../dist/src/logging.js');
+    // Same ECS JSON as the roles, so Kibana parses supervisor and application lines alike.
+    const logger = createLogger({ ...config.env, ELASTIC_APM_SERVICE_NODE_NAME: nodeName('supervisor') }, false);
     const children = [];
     let stopping = false;
     let ready = false;
@@ -82,12 +87,9 @@ function launchStack(options) {
         config.env.BIND_HOST && !['0.0.0.0', '::'].includes(config.env.BIND_HOST) ? config.env.BIND_HOST : '127.0.0.1';
     const apiBase = `http://${apiHost.includes(':') ? '[' + apiHost + ']' : apiHost}:${config.ports.api}`;
     const running = child => child.exitCode === null && child.signalCode === null;
-    const notify = (event, level = 'info') => {
-        if (shouldLog(config.logging.level, level)) {
-            const line = JSON.stringify({ level: level.toUpperCase(), component: 'obf-supervisor', ...event });
-            if (level === 'error') console.error(line);
-            else console.log(line);
-        }
+    const notify = (event, level = 'info', err) => {
+        const { event: action, ...detail } = event;
+        logger[level]({ ...(err ? { err } : {}), 'event.action': action, obf: detail }, `Supervisor: ${action}`);
         if (process.send && process.connected) process.send(event);
     };
     const signal = (child, value) => {
@@ -155,6 +157,7 @@ function launchStack(options) {
             env: {
                 ...config.env,
                 PORT: String(port),
+                ELASTIC_APM_SERVICE_NODE_NAME: nodeName(role),
                 OBF_STACK_MODE: role === 'api' ? '1' : '0',
                 BIND_HOST: role === 'api' ? config.env.BIND_HOST || '0.0.0.0' : '127.0.0.1'
             },
@@ -163,8 +166,8 @@ function launchStack(options) {
         });
         children.push({ role, child });
         notify({ event: 'child_started', role, pid: child.pid, port });
-        child.once('error', () => {
-            notify({ event: 'child_error', role }, 'error');
+        child.once('error', err => {
+            notify({ event: 'child_error', role }, 'error', err);
             void stop(1, false);
         });
         child.once('exit', (code, signal) => {
@@ -199,12 +202,26 @@ function launchStack(options) {
     return { children, stop };
 }
 
-module.exports = { configuration, launchStack };
+/**
+ * A stack that cannot start is one ECS `fatal` line, written even with LOG_LEVEL=silent or an
+ * invalid LOG_LEVEL. Plain stderr is the fallback when the application is not built.
+ */
+function reportStartupFailure(error) {
+    try {
+        const { createLogger } = require('../dist/src/logging.js');
+        const env = { ...process.env, LOG_LEVEL: 'fatal', ELASTIC_APM_SERVICE_NODE_NAME: nodeName('supervisor') };
+        createLogger(env, false).fatal({ err: error, 'event.action': 'startup_failed' }, error.message);
+    } catch {
+        console.error(error.message);
+    }
+    process.exitCode = 1;
+}
+
+module.exports = { configuration, launchStack, reportStartupFailure };
 if (require.main === module) {
     try {
         launchStack({ local: process.argv.includes('--local') });
     } catch (error) {
-        console.error(error.message);
-        process.exitCode = 1;
+        reportStartupFailure(error);
     }
 }

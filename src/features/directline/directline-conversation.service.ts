@@ -200,12 +200,13 @@ export class DirectlineConversationService {
                     timeout: 5000
                 })
             );
-        } catch {
-            throw new BotDeliveryException();
+        } catch (error) {
+            throw new BotDeliveryException('inline_post_failed', error);
         }
         // Echo to the client only once the bot accepted it. Stored and numbered like bot replies, so
         // a reconnecting client gets its own messages back too.
-        this.logger.verbose(`User sends type: ${newActivity.type}, text: ${newActivity.text}`);
+        // Message text is user content and stays out of the logs.
+        this.logger.verbose(`User sends type: ${newActivity.type}, id: ${newActivity.id}`);
         await this.publisher.publish(conversationId, newActivity, seq);
         return { id: newActivity.id };
     }
@@ -243,14 +244,15 @@ export class DirectlineConversationService {
         // Create the activity
         const { activity: newActivity, seq } = await this.createActivity(conversationId, activity);
 
-        this.logger.verbose(`Bot replies with type: ${newActivity.type}, text: ${newActivity.text}`);
+        // Message text is user content and stays out of the logs.
+        this.logger.verbose(`Bot replies with type: ${newActivity.type}, id: ${newActivity.id}`);
         const watermark = await this.publisher.publish(conversationId, newActivity, seq);
         if (seq !== null && this.dispatch?.adaptive?.enabled) {
             // Only the authenticated bot callback contributes a sample. Echoes,
             // typing and socket replay cannot masquerade as bot work completing.
             await this.dispatch.adaptive
                 .observe(conversationId, watermark, newActivity.replyToId)
-                .catch(() => this.logger.warn('Reply latency observation unavailable'));
+                .catch((err: unknown) => this.logger.warn({ err }, 'Reply latency observation unavailable'));
         }
         return { id: newActivity.id };
     }

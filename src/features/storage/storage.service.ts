@@ -61,7 +61,8 @@ export class StorageService implements OnModuleDestroy {
             } catch (e: unknown) {
                 throw new HttpException(
                     `Could not upload an incoming file: ${file.filename}: ${String(e)}`,
-                    HttpStatus.INTERNAL_SERVER_ERROR
+                    HttpStatus.INTERNAL_SERVER_ERROR,
+                    { cause: e }
                 );
             }
         }

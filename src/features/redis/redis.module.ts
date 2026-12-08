@@ -19,7 +19,7 @@ async function connect(configService: ConfigService, name: string): Promise<Redi
         connectTimeout: 2000,
         ...(name === REDIS_CLIENT ? { commandTimeout: 3000, maxRetriesPerRequest: 1, enableOfflineQueue: false } : {})
     });
-    client.on('error', (err: Error) => logger.error(`${name}: ${err.message}`));
+    client.on('error', (err: Error) => logger.error({ err }, `${name}: ${err.message}`));
     try {
         await client.connect();
     } catch (e: unknown) {

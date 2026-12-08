@@ -13,6 +13,8 @@ import { REDIS_CLIENT } from './features/redis/redis.constants';
 import { ProcessLoadService } from './features/health/process-load.service';
 import { DispatchService } from './features/dispatch/dispatch.service';
 import { attachStackLifecycle } from './stack-lifecycle';
+import { Logger } from 'nestjs-pino';
+import { start } from './startup';
 
 async function bootstrap() {
     // Proxies in front of OBF. Client IP comes from X-Forwarded-For, or the connection IP when it is missing
@@ -21,9 +23,13 @@ async function bootstrap() {
         AppModule,
         new FastifyAdapter({ trustProxy: (_address, hop) => hop < trustProxy }),
         {
-            logger: loggingConfiguration().nestLevels
+            logger: loggingConfiguration().nestLevels,
+            // Hold startup lines until the ECS logger is attached; a failed start is reported by start()
+            bufferLogs: true,
+            abortOnError: false
         }
     );
+    app.useLogger(app.get(Logger));
     // SIGTERM runs the gateway drain (readiness 503, then close sockets) before the server stops
     app.enableShutdownHooks();
     attachStackLifecycle(app, () => app.get(DispatchService).beginDrain());
@@ -60,26 +66,4 @@ async function bootstrap() {
     });
     await app.listen(process.env.PORT ?? 1986, process.env.BIND_HOST ?? '0.0.0.0');
 }
-if (loggingConfiguration().nestLevels.includes('log')) {
-    console.log(` _____                                                                                  _____ 
-( ___ )                                                                                ( ___ )
- |   |~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~|   | 
- |   |                                                                                  |   | 
- |   |   ██████╗ ██████╗ ███████╗███╗   ██╗    ██████╗  ██████╗ ████████╗               |   | 
- |   |  ██╔═══██╗██╔══██╗██╔════╝████╗  ██║    ██╔══██╗██╔═══██╗╚══██╔══╝               |   | 
- |   |  ██║   ██║██████╔╝█████╗  ██╔██╗ ██║    ██████╔╝██║   ██║   ██║                  |   | 
- |   |  ██║   ██║██╔═══╝ ██╔══╝  ██║╚██╗██║    ██╔══██╗██║   ██║   ██║                  |   | 
- |   |  ╚██████╔╝██║     ███████╗██║ ╚████║    ██████╔╝╚██████╔╝   ██║                  |   | 
- |   |   ╚═════╝ ╚═╝     ╚══════╝╚═╝  ╚═══╝    ╚═════╝  ╚═════╝    ╚═╝                  |   | 
- |   |                                                                                  |   | 
- |   |  ███████╗██████╗  █████╗ ███╗   ███╗███████╗██╗    ██╗ ██████╗ ██████╗ ██╗  ██╗  |   | 
- |   |  ██╔════╝██╔══██╗██╔══██╗████╗ ████║██╔════╝██║    ██║██╔═══██╗██╔══██╗██║ ██╔╝  |   | 
- |   |  █████╗  ██████╔╝███████║██╔████╔██║█████╗  ██║ █╗ ██║██║   ██║██████╔╝█████╔╝   |   | 
- |   |  ██╔══╝  ██╔══██╗██╔══██║██║╚██╔╝██║██╔══╝  ██║███╗██║██║   ██║██╔══██╗██╔═██╗   |   | 
- |   |  ██║     ██║  ██║██║  ██║██║ ╚═╝ ██║███████╗╚███╔███╔╝╚██████╔╝██║  ██║██║  ██╗  |   | 
- |   |  ╚═╝     ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝     ╚═╝╚══════╝ ╚══╝╚══╝  ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═╝  |   | 
- |   |                                                                                  |   | 
- |___|~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~|___| 
-(_____)                                                                                (_____)`);
-}
-void bootstrap();
+start('api', bootstrap);
