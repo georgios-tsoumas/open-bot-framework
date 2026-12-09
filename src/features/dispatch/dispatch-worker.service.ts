@@ -376,7 +376,7 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                         const backoff = Math.max(0, nextAttemptAt - Date.now());
                         const cooldown =
                             backoff || (await this.limiter.acquire(data.endpoint, this.dispatch.adaptive.enabled));
-                        const delay = cooldown || (await this.dispatch.adaptive.acquire(data, attempts > 0));
+                        const delay = cooldown || (await this.dispatch.adaptive.acquire(data, attempts > 0, deadline));
                         if (delay === 0) break;
                         if (!waiting) {
                             waiting = true;

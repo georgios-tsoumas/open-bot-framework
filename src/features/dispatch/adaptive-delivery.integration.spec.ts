@@ -154,6 +154,93 @@ integration('adaptive actual-reply correlation and distributed learning', () => 
         await restarted.acquire(other);
         expect((JSON.parse((await redis.get(`${restarted.key(other)}:model`))!) as AdaptiveModel).rate).toBe(100);
     });
+    it('does not let a new request steal the permit from an older waiter on another replica', async () => {
+        a = new AdaptiveDelivery(redis, errors(), prefix);
+        b = new AdaptiveDelivery(peer, errors(), prefix);
+        const initial = data(),
+            older = data(),
+            newer = data();
+        await a.acquire(initial);
+        const budget = `${a.key(initial)}:budget`;
+        const clock = await redis.time();
+        const frozen = Number(clock[0]) * 1000 + Number(clock[1]) / 1000 + 60000;
+        await redis.hset(budget, 'tokens', 0, 'stamp', frozen);
+        expect(await a.acquire(older)).toBeGreaterThan(0);
+        await redis.hset(budget, 'tokens', 1);
+        expect(await b.acquire(newer)).toBeGreaterThan(0);
+        expect(await a.acquire(older)).toBe(0);
+    });
+    it('preserves a waiter position across polls and releases canceled waiters without bot failures', async () => {
+        a = new AdaptiveDelivery(redis, errors(), prefix);
+        b = new AdaptiveDelivery(peer, errors(), prefix);
+        const initial = data(),
+            older = data(),
+            second = data(),
+            third = data();
+        await a.acquire(initial);
+        await a.fail(initial, true);
+        const base = a.key(initial),
+            budget = `${base}:budget`;
+        await redis.hset(budget, 'tokens', 0, 'stamp', Date.now() + 60000);
+        expect(await a.acquire(older)).toBeGreaterThan(0);
+        expect(await b.acquire(second)).toBeGreaterThan(0);
+        expect(await a.acquire(older)).toBeGreaterThan(0);
+        expect(await b.acquire(third)).toBeGreaterThan(0);
+        await redis.hset(budget, 'tokens', 1);
+        expect(await b.acquire(second)).toBeGreaterThan(0);
+        await a.fail(older, true);
+        expect(await b.acquire(second)).toBe(0);
+        await b.fail(second, true);
+        await redis.hset(budget, 'tokens', 1);
+        expect(await a.acquire(third)).toBe(0);
+        expect((JSON.parse((await redis.get(`${base}:model`))!) as AdaptiveModel).rate).toBe(100);
+        expect(await redis.zcard(`${base}:admission`)).toBe(0);
+        expect(await redis.zcard(`${base}:admission-leases`)).toBe(0);
+    });
+    it('allows another replica to proceed when a waiting worker disappears', async () => {
+        a = new AdaptiveDelivery(redis, errors(), prefix);
+        b = new AdaptiveDelivery(peer, errors(), prefix);
+        const initial = data(),
+            lost = data(),
+            survivor = data();
+        await a.acquire(initial);
+        await a.fail(initial, true);
+        const base = a.key(initial),
+            budget = `${base}:budget`;
+        await redis.hset(budget, 'tokens', 0, 'stamp', Date.now() + 60000);
+        await a.acquire(lost);
+        const [lostKey] = await redis.zrange(`${base}:admission`, 0, -1);
+        // Simulate lease expiry instead of making this test depend on a two-second sleep.
+        await redis.zadd(`${base}:admission-leases`, 0, lostKey);
+        await redis.hset(budget, 'tokens', 1);
+        expect(await b.acquire(survivor)).toBe(0);
+        expect(await redis.zcard(`${base}:admission`)).toBe(0);
+        expect((JSON.parse((await redis.get(`${base}:model`))!) as AdaptiveModel).failures).toBe(0);
+    });
+    it('bounds waiting metadata and does not admit a request past its delivery deadline', async () => {
+        const c = errors();
+        c.set('BOT_ADAPTIVE_MAX_PENDING', 2);
+        a = new AdaptiveDelivery(redis, c, prefix);
+        const initial = data(),
+            one = data(),
+            two = data(),
+            extra = data();
+        await a.acquire(initial);
+        await a.fail(initial, true);
+        const base = a.key(initial),
+            budget = `${base}:budget`;
+        await redis.hset(budget, 'tokens', 0, 'stamp', Date.now() + 60000);
+        await a.acquire(one);
+        await a.acquire(two);
+        expect(await a.acquire(extra)).toBeGreaterThan(0);
+        expect(await redis.zcard(`${base}:admission`)).toBe(2);
+        await a.fail(one, true);
+        await a.fail(two, true);
+        await redis.hset(budget, 'tokens', 1);
+        expect(await a.acquire(extra, false, Date.now() - 1)).toBeGreaterThan(0);
+        expect(await redis.zcard(`${base}:admission`)).toBe(0);
+        expect(await redis.zcard(`${base}:pending`)).toBe(0);
+    });
     it('defaults to error-boundary probing and validates the new controls', () => {
         expect(new AdaptiveDelivery(redis, new ConfigService(), prefix).strategy).toBe('errors');
         for (const [key, value] of [
