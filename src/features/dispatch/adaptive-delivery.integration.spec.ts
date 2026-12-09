@@ -12,11 +12,12 @@ integration('adaptive actual-reply correlation and distributed learning', () => 
     const config = () =>
         new ConfigService({
             BOT_ADAPTIVE_ENABLED: 'true',
+            BOT_ADAPTIVE_STRATEGY: 'latency',
             BOT_ADAPTIVE_INITIAL_RATE: '100',
             BOT_ADAPTIVE_WINDOW_MS: '100',
             BOT_ADAPTIVE_REPLY_TIMEOUT_MS: '200'
         });
-    const data = (connection = 'one', conversation = randomUUID()): AdaptiveDispatch => ({
+    const data = (connection = 'one', conversation: string = randomUUID()): AdaptiveDispatch => ({
         botConnectionId: connection,
         conversationId: conversation,
         endpoint: 'http://isolated.invalid/bot',
@@ -45,6 +46,125 @@ integration('adaptive actual-reply correlation and distributed learning', () => 
         await b.observe(item.conversationId, cursor, item.activity.id);
         return cursor;
     };
+    const errors = () => {
+        const c = config();
+        c.set('BOT_ADAPTIVE_STRATEGY', 'errors');
+        return c;
+    };
+    it('cuts the shared rate immediately on one failure without waiting for an unfinished cohort', async () => {
+        a = new AdaptiveDelivery(redis, errors(), prefix);
+        b = new AdaptiveDelivery(peer, errors(), prefix);
+        const first = data(),
+            second = data();
+        await a.acquire(first);
+        await sleep(20);
+        await b.acquire(second);
+        await a.fail(first);
+        let model = JSON.parse((await redis.get(`${a.key(first)}:model`))!) as AdaptiveModel;
+        expect(model.rate).toBe(70);
+        expect(model.errorProbe?.retreats).toBe(1);
+        // Same-generation failures across replicas cannot cause repeated multiplicative cuts.
+        await b.fail(second);
+        model = JSON.parse((await redis.get(`${a.key(first)}:model`))!) as AdaptiveModel;
+        expect(model.rate).toBe(70);
+        expect(model.errorProbe?.retreats).toBe(1);
+        await sleep(110);
+        await Promise.all([a.tick(), b.tick()]);
+        model = JSON.parse((await redis.get(`${a.key(first)}:model`))!) as AdaptiveModel;
+        expect(model.rate).toBe(70);
+        expect(model.failures).toBe(2);
+        expect(model.errorProbe?.retreats).toBe(1);
+        const stillFailing = data();
+        expect(await a.acquire(stillFailing)).toBe(0);
+        await a.fail(stillFailing);
+        model = JSON.parse((await redis.get(`${a.key(first)}:model`))!) as AdaptiveModel;
+        expect(model.rate).toBeCloseTo(49);
+        expect(model.errorProbe?.retreats).toBe(2);
+    });
+    it('pauses every replica for one window after a cut so an old overload burst cannot collapse the new rate', async () => {
+        a = new AdaptiveDelivery(redis, errors(), prefix);
+        b = new AdaptiveDelivery(peer, errors(), prefix);
+        const first = data(),
+            next = data();
+        await a.acquire(first);
+        await a.fail(first);
+        expect(await b.acquire(next)).toBeGreaterThan(0);
+        await b.fail(next); // A denied admission did not create an observation.
+        const key = `${a.key(first)}:model`;
+        expect((JSON.parse((await redis.get(key))!) as AdaptiveModel).rate).toBe(70);
+        await sleep(120);
+        expect(await b.acquire(next)).toBe(0);
+        await b.fail(next);
+        expect((JSON.parse((await redis.get(key))!) as AdaptiveModel).rate).toBeCloseTo(49);
+    });
+    it('honours backoff discovered while expiring a prior request in the same conversation', async () => {
+        a = new AdaptiveDelivery(redis, errors(), prefix);
+        const first = data(),
+            next = data('one', first.conversationId);
+        await a.acquire(first);
+        await sleep(240);
+        expect(await a.acquire(next)).toBeGreaterThan(0);
+        const model = JSON.parse((await redis.get(`${a.key(first)}:model`))!) as AdaptiveModel;
+        expect(model.rate).toBe(70);
+        expect(model.errorProbe?.retreats).toBe(1);
+    });
+    it('backs off when a reply goes missing and excludes pre-dispatch cancellations', async () => {
+        a = new AdaptiveDelivery(redis, errors(), prefix);
+        const skipped = data(),
+            missing = data();
+        await a.acquire(skipped);
+        await a.fail(skipped, true);
+        expect((JSON.parse((await redis.get(`${a.key(skipped)}:model`))!) as AdaptiveModel).rate).toBe(100);
+        await sleep(20);
+        await a.acquire(missing);
+        await sleep(240);
+        await a.tick();
+        const model = JSON.parse((await redis.get(`${a.key(missing)}:model`))!) as AdaptiveModel;
+        expect(model.rate).toBe(70);
+        expect(model.failures).toBe(1);
+        expect(model.skipped).toBe(1);
+    });
+    it('uses the persisted per-connection surface after restart without applying it to another bot', async () => {
+        const fixtureConfig = errors();
+        fixtureConfig.set('BOT_ADAPTIVE_MIN_REPLIES', 1);
+        a = new AdaptiveDelivery(redis, fixtureConfig, prefix);
+        const item = data();
+        await a.acquire(item);
+        const key = `${a.key(item)}:model`;
+        const model = JSON.parse((await redis.get(key))!) as AdaptiveModel;
+        model.previousReplyMs = 500;
+        model.cells['known-loss'] = {
+            observations: 10,
+            messages: 100,
+            qualifiedMessages: 100,
+            recommendedRate: 7,
+            achievedRate: 10,
+            failureFraction: 1,
+            replyMs: 500
+        };
+        await redis.set(key, JSON.stringify(model));
+        await a.fail(item);
+        await sleep(110);
+        const restarted = new AdaptiveDelivery(peer, fixtureConfig, prefix);
+        await restarted.tick();
+        const recovered = JSON.parse((await redis.get(key))!) as AdaptiveModel;
+        expect(recovered.rate).toBeCloseTo(7);
+        expect(recovered.surfacePrediction).toBeCloseTo(7);
+        const other = data('independent');
+        await restarted.acquire(other);
+        expect((JSON.parse((await redis.get(`${restarted.key(other)}:model`))!) as AdaptiveModel).rate).toBe(100);
+    });
+    it('defaults to error-boundary probing and validates the new controls', () => {
+        expect(new AdaptiveDelivery(redis, new ConfigService(), prefix).strategy).toBe('errors');
+        for (const [key, value] of [
+            ['BOT_ADAPTIVE_STRATEGY', 'other'],
+            ['BOT_ADAPTIVE_GROWTH_PERCENT', 0],
+            ['BOT_ADAPTIVE_BACKOFF_PERCENT', 100],
+            ['BOT_ADAPTIVE_HEALTHY_WINDOWS', 0]
+        ]) {
+            expect(() => new AdaptiveDelivery(redis, new ConfigService({ [key]: value }), prefix)).toThrow();
+        }
+    });
     it('shares admission across replicas but separates two connections using the same URL', async () => {
         const item = data();
         expect(await a.acquire(item)).toBe(0);

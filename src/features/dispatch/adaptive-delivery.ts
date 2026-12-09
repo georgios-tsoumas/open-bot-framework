@@ -2,6 +2,7 @@ import { ConfigService } from '@nestjs/config';
 import { createHash } from 'crypto';
 import Redis from 'ioredis';
 import { activityStreamKey } from '../directline/conversation-stream.types';
+import { ErrorBoundaryOptions, learnErrorBoundary } from './error-boundary-policy';
 import { AdaptiveModel, initialModel, learnReplySurface, ReplyObservation } from './adaptive-policy';
 
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -22,6 +23,24 @@ local function finish(marker,key,outcome,latency)
     else c.failed=c.failed+1 end
     redis.call('SET',marker.cohort,cjson.encode(c),'PX',marker.ttl)
   end
+  if outcome=='failed' and marker.lossBackoff then
+    local rawModel=redis.call('GET',marker.base..':model')
+    if rawModel then
+      local model=cjson.decode(rawModel)
+      local p=model.errorProbe or {generation=0,lastLossGeneration=-1,changedWindow=-1,healthyWindows=0,messages=0,settling=0,retreats=0}
+      if marker.generation > p.lastLossGeneration then
+        local target=math.max(0.1,math.min(model.rate,marker.allowance*(1-marker.lossBackoff/100)))
+        if target < model.rate then
+          local t=redis.call('TIME'); local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000)
+          p.lastLossGeneration=marker.generation; p.generation=p.generation+1
+          p.changedWindow=math.floor(now/marker.windowMs); p.settling=marker.settlingWindows; p.cooldownUntil=now+marker.windowMs
+          p.boundaryRate=marker.allowance; p.lossWindow=marker.window; p.healthyWindows=0; p.messages=0; p.lastHealthyWindow=nil
+          p.retreats=p.retreats+1; model.errorProbe=p; model.rate=target; model.operatingRate=math.min(model.operatingRate or target,target); model.reason='failed-reply-backoff'
+          redis.call('SET',marker.base..':model',cjson.encode(model),'PX',marker.ttl)
+        end
+      end
+    end
+  end
   redis.call('ZREM',marker.base..':pending',key)
   redis.call('HDEL',marker.correlation,marker.activity)
   redis.call('DEL',key)
@@ -39,6 +58,8 @@ export interface AdaptiveDispatch {
  * locally measured controller is reviewed for production. */
 export class AdaptiveDelivery {
     readonly enabled: boolean;
+    readonly strategy: 'errors' | 'latency';
+    readonly errorOptions: ErrorBoundaryOptions;
     readonly initialRate: number;
     readonly windowMs: number;
     readonly replyTimeoutMs: number;
@@ -55,6 +76,17 @@ export class AdaptiveDelivery {
         prefix: string
     ) {
         this.enabled = String(config.get('BOT_ADAPTIVE_ENABLED') ?? 'false') === 'true';
+        const strategy = String(config.get('BOT_ADAPTIVE_STRATEGY') ?? 'errors');
+        if (strategy !== 'errors' && strategy !== 'latency') throw new Error('Invalid BOT_ADAPTIVE_STRATEGY');
+        this.strategy = strategy;
+        this.errorOptions = {
+            growthPercent: integer(config, 'BOT_ADAPTIVE_GROWTH_PERCENT', 25, 1, 100),
+            boundaryGrowthPercent: integer(config, 'BOT_ADAPTIVE_BOUNDARY_GROWTH_PERCENT', 5, 1, 100),
+            backoffPercent: integer(config, 'BOT_ADAPTIVE_BACKOFF_PERCENT', 30, 1, 90),
+            healthyWindows: integer(config, 'BOT_ADAPTIVE_HEALTHY_WINDOWS', 1, 1, 100),
+            minReplies: integer(config, 'BOT_ADAPTIVE_MIN_REPLIES', 8, 1, 100000),
+            settlingWindows: integer(config, 'BOT_ADAPTIVE_SETTLING_WINDOWS', 2, 0, 100)
+        };
         this.initialRate = integer(config, 'BOT_ADAPTIVE_INITIAL_RATE', 8, 1, 100000);
         this.windowMs = integer(config, 'BOT_ADAPTIVE_WINDOW_MS', 2000, 100, 60000);
         this.replyTimeoutMs = integer(config, 'BOT_ADAPTIVE_REPLY_TIMEOUT_MS', 30000, 100, 300000);
@@ -85,9 +117,21 @@ export class AdaptiveDelivery {
             await this.redis.eval(
                 `${clock}${finish}
           local existing=redis.call('GET',KEYS[3]); if existing then return 0 end
+          -- Expiry can lower the allowance. Process it before reading the model,
+          -- so this admission also respects the new generation and settling pause.
+          for _,k in ipairs(redis.call('HVALS',KEYS[4])) do
+            local value=redis.call('GET',k)
+            if value then
+              local m=cjson.decode(value)
+              if now>=m.deadline then finish(m,k,m.ambiguous and 'skipped' or 'failed',0) end
+            end
+          end
           local raw=redis.call('GET',KEYS[1]); if not raw then raw=ARGV[1]; redis.call('SET',KEYS[1],raw,'PX',ARGV[5]) end
           local model=cjson.decode(raw)
           redis.call('ZADD',KEYS[6],now,ARGV[2]); redis.call('PEXPIRE',KEYS[6],ARGV[5])
+          if model.errorProbe and model.errorProbe.cooldownUntil and now<model.errorProbe.cooldownUntil then
+            return math.max(1,math.ceil(model.errorProbe.cooldownUntil-now))
+          end
           if redis.call('ZCARD',ARGV[2]..':pending') >= tonumber(ARGV[7]) then return 100 end
           local stamp=tonumber(redis.call('HGET',KEYS[2],'stamp') or now)
           local tokens=math.min(1,tonumber(redis.call('HGET',KEYS[2],'tokens') or '1')+math.max(0,now-stamp)*model.rate/1000)
@@ -115,7 +159,8 @@ export class AdaptiveDelivery {
               else m.ambiguous=true; ambiguous=true; redis.call('SET',k,cjson.encode(m),'PX',ARGV[5]) end
             end
           end
-          local marker={base=ARGV[2],activity=ARGV[6],started=now,deadline=now+tonumber(ARGV[4]),baseline=baseline,cohort=cohort,correlation=KEYS[4],ttl=tonumber(ARGV[5]),ambiguous=ambiguous,retried=ARGV[8]=='true'}
+          local marker={base=ARGV[2],activity=ARGV[6],started=now,deadline=now+tonumber(ARGV[4]),baseline=baseline,cohort=cohort,correlation=KEYS[4],ttl=tonumber(ARGV[5]),ambiguous=ambiguous,retried=ARGV[8]=='true',window=epoch,allowance=model.rate,generation=model.errorProbe and model.errorProbe.generation or 0,windowMs=tonumber(ARGV[3]),settlingWindows=tonumber(ARGV[10])}
+          if tonumber(ARGV[9])>0 then marker.lossBackoff=tonumber(ARGV[9]) end
           redis.call('SET',KEYS[3],cjson.encode(marker),'PX',ARGV[5])
           redis.call('HSET',KEYS[4],ARGV[6],KEYS[3]); redis.call('PEXPIRE',KEYS[4],ARGV[5])
           redis.call('ZADD',ARGV[2]..':pending',now+tonumber(ARGV[4]),KEYS[3]); redis.call('PEXPIRE',ARGV[2]..':pending',ARGV[5])
@@ -134,7 +179,9 @@ export class AdaptiveDelivery {
                 this.retentionMs,
                 data.activity.id,
                 this.maxPending,
-                String(retried)
+                String(retried),
+                this.strategy === 'errors' ? this.errorOptions.backoffPercent : 0,
+                this.errorOptions.settlingWindows
             )
         );
     }
@@ -220,10 +267,14 @@ export class AdaptiveDelivery {
                     const model = JSON.parse(result[0]) as AdaptiveModel;
                     this.summaries.set(base.slice(-16), model);
                     if (result.length < 3) break;
-                    const next = learnReplySurface(model, {
+                    const observation = {
                         ...(JSON.parse(result[2]) as ReplyObservation),
                         observedWindow: Number(result[3])
-                    });
+                    };
+                    const next =
+                        this.strategy === 'errors'
+                            ? learnErrorBoundary(model, observation, this.errorOptions)
+                            : learnReplySurface(model, observation);
                     const won = await this.redis.eval(
                         `
                       if redis.call('GET',KEYS[1])~=ARGV[1] or redis.call('GET',KEYS[2])~=ARGV[2] then return 0 end
@@ -248,7 +299,12 @@ export class AdaptiveDelivery {
     snapshot() {
         return [...this.summaries].slice(-16).map(([connection, m]) => ({
             connection,
+            strategy: this.strategy,
+            cooldownUntil: m.errorProbe?.cooldownUntil,
+            retreats: m.errorProbe?.retreats || 0,
             rate: m.rate,
+            operatingRate: m.operatingRate,
+            surfacePrediction: m.surfacePrediction,
             baselineMs: m.baselineMs,
             replyMs: m.previousReplyMs,
             updates: m.updates,
@@ -257,8 +313,8 @@ export class AdaptiveDelivery {
             skipped: m.skipped,
             cells: Object.keys(m.cells).length,
             reason: m.reason,
-            lastHealthyRate: m.probe?.healthyRate,
-            lastHealthyReplyMs: m.probe?.healthyReplyMs
+            lastHealthyRate: this.strategy === 'errors' ? m.errorProbe?.healthyRate : m.probe?.healthyRate,
+            lastHealthyReplyMs: this.strategy === 'errors' ? m.errorProbe?.healthyReplyMs : m.probe?.healthyReplyMs
         }));
     }
 }
