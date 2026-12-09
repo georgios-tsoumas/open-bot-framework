@@ -1,6 +1,7 @@
 /** Two measured inputs: actual reply delay and failed-reply fraction.
  * Applied rate and probe history attribute feedback to the action that caused it. */
 export interface SurfaceCell {
+    qualifiedMessages?: number;
     observations: number;
     messages: number;
     recommendedRate: number;
@@ -24,7 +25,26 @@ export interface ProbeState {
     warningRate?: number;
     settling: number;
 }
+export interface ErrorProbeState {
+    generation: number;
+    lastLossGeneration: number;
+    changedWindow: number;
+    healthyWindows: number;
+    messages: number;
+    lastHealthyWindow?: number;
+    settling: number;
+    boundaryRate?: number;
+    healthyRate?: number;
+    healthyReplyMs?: number;
+    retreats: number;
+    cooldownUntil?: number;
+    lossWindow?: number;
+    reconciledLossWindow?: number;
+}
 export interface AdaptiveModel {
+    errorProbe?: ErrorProbeState;
+    operatingRate?: number;
+    surfacePrediction?: number;
     rate: number;
     baselineMs: number;
     previousReplyMs: number;

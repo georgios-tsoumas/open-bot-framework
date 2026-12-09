@@ -2,6 +2,72 @@
 
 This opt-in experiment implements a two-input learned response surface: actual bot-reply delay and failed-delivery fraction determine an aggregate sending rate for each OBF bot connection. It does not change the bot or the Direct Line acknowledgement contract. `BOT_ADAPTIVE_ENABLED=false` and `DISPATCH_ELASTIC_ENABLED=false` preserve existing dispatch behaviour.
 
+## Error-boundary discovery and learned operating surface
+
+`BOT_ADAPTIVE_STRATEGY=errors` is the new default when adaptive delivery is enabled.
+`BOT_ADAPTIVE_STRATEGY=latency` preserves the previous 5% probing / early latency-retreat
+algorithm for comparison and rollback. Adaptive delivery itself remains opt-in.
+
+The **probe discovers** capacity; the **surface learns** a separate operating
+recommendation per bot connection. Completed, demand-backed probes train the mapping
+from actual reply delay and failure fraction to observed supported rates. The model
+interpolates nearby trained cells, weighted by evidence and distance; an untrained
+region requires exploration instead of inventing a capacity. More loss steepens the
+recommendation even when surviving replies remain fast. Underfed traffic does not
+teach a low capacity. Existing cells without qualified evidence remain historical
+statistics until fresh probes train them.
+
+`rate` is the actual current allowance, including a temporary probe.
+`operatingRate` is the learned recommendation for the observed delay/loss region;
+`surfacePrediction` is the recommendation before incorporating the latest observation.
+Successful probes teach the higher operating point; failed probes revise it down.
+The surface is consulted when recovering towards known capacity and when choosing
+a lower rate after failures, rather than only being recorded as telemetry.
+
+The error-boundary policy allows small latency fluctuations without cancelling an
+increase. It probes above the learned operating point until errors expose a boundary.
+This deliberately permits some failed attempts during discovery. It does not interpret
+successful-but-slow replies alone as overload; a missing reply becomes failure only
+at its configured reply deadline.
+
+On an explicit failed delivery, Redis immediately reduces the shared allowance;
+it does not wait for the rest of that cohort to finish. Each probe generation can
+trigger that immediate backoff once, so delayed failures from the same probe do not
+compound the reduction across replicas. Failures from the new, lower allowance can
+trigger another reduction. After each immediate cut, all replicas pause admissions
+for one observation window so the previous burst can clear; retries share this pause.
+The controller then waits for the configured complete settling windows before probing.
+When the cohort completes, its actual loss fraction
+updates the surface and can select a lower learned recommendation only when its
+classified outcome count meets `BOT_ADAPTIVE_MIN_REPLIES`. A one-request partial
+window still triggers immediate backoff, but cannot establish a confident 100%
+loss region or compound the cut through interpolation. Upward probing
+still requires complete, current cohorts: unfinished and ambiguous replies are never
+assumed successful. Conversation ordering and delivery retries are unchanged.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `BOT_ADAPTIVE_STRATEGY` | `errors` | Error-boundary discovery, or the previous `latency` policy. |
+| `BOT_ADAPTIVE_GROWTH_PERCENT` | `25` | Upward discovery probe, 1–100%. |
+| `BOT_ADAPTIVE_BOUNDARY_GROWTH_PERCENT` | `5` | Smaller probe near a previously observed failure boundary. |
+| `BOT_ADAPTIVE_BACKOFF_PERCENT` | `30` | Immediate first-error reduction, 1–90%. The learned surface may recommend less. |
+| `BOT_ADAPTIVE_HEALTHY_WINDOWS` | `1` | Complete current healthy windows required before probing. |
+| `BOT_ADAPTIVE_MIN_REPLIES` | `8` | Classified successful replies required for a probe; also minimum qualified surface evidence. |
+| `BOT_ADAPTIVE_SETTLING_WINDOWS` | `2` | Complete current windows held after a failure before probing again. |
+
+At the default two-second window, eligible healthy probes progress from 8 to 10,
+12.5, 15.625 requests/second, etc. Actual elapsed growth is slower because replies
+must finish and pre-change cohorts cannot validate a new probe. A learned failure
+boundary is not a permanent cap: smaller probes can discover recovery or added bot
+capacity. Settings are shared policy values, not multiplied by worker count.
+
+Use the same strategy and options on all API and worker replicas. The API also
+processes actual replies and expiry/correlation feedback. Deploy consistently and
+drain in-flight observations before changing strategy; this version keeps existing
+Redis model keys and does not migrate or erase them. `BOT_ADAPTIVE_INITIAL_RATE`
+only initializes new models, not already learned connections. No database migration,
+new queue, or additional Redis connection is required.
+
 ## Measurement
 
 Immediately before dispatch, the worker records a Redis timestamp, outgoing activity ID, conversation ID and the existing publication watermark. Authenticated non-typing bot callbacks return a new publication watermark. Its Redis timestamp minus the dispatch timestamp measures the request-to-reply delay, including the bot and callback path but excluding OBF's admission queue. User echoes, replay and typing do not produce samples. Greeting/event requests are included when they produce a reply.
@@ -10,9 +76,9 @@ A supplied `replyToId` matches the exact outgoing activity within that conversat
 
 The controller counts explicit dispatch failures and missing actual replies. Requests that expire or lose their worker assignment after admission but before HTTP dispatch are excluded rather than attributed to the bot. HTTP 200 alone does not count as a successful reply. A reply received before a delayed HTTP ACK can complete the measurement; public POST success still waits for the HTTP ACK. No activity is resent to obtain a sample. Bot 429/503 cooldown remains honoured.
 
-Cohorts contain requests actually admitted in a time window. A cohort is learned only when the window is closed and every request has a reply, failure, expiry or excluded correlation. Outstanding observations are never assumed successful. Redis CAS consumes each cohort once across all worker replicas. Redis errors cannot grant an unconfirmed sending permit.
+Cohorts contain requests actually admitted in a time window. A cohort trains the surface only when the window is closed and every request has a reply, failure, expiry or excluded correlation. Outstanding observations are never assumed successful. Redis CAS consumes each cohort once across all worker replicas. Redis errors cannot grant an unconfirmed sending permit.
 
-## Learned surface and exploration
+## Previous latency strategy (`BOT_ADAPTIVE_STRATEGY=latency`)
 
 Each OBF connection ID plus normalized endpoint URL owns its model, under the environment's dispatch prefix. Changing its endpoint starts a fresh model. There is no model per worker or per pod and replica count does not multiply the rate. Models use existing Redis command connections, with bounded pending observations and a configurable retention TTL. Worker restarts reuse the shared model; Redis data loss resets learning to its initial probe rate.
 
@@ -47,3 +113,49 @@ Models are polled in rotating batches of 64 connections per worker tick, with bo
 ## Local experiment
 
 Use `OBF_TEST_REDIS_URI=redis://127.0.0.1:16379/13 OBF_TEST_KAFKA_BROKERS=127.0.0.1:19092 node load-tests/resilience/adaptive-delivery.cjs <output-directory>` after building. The harness requires loopback Redis/Kafka, creates isolated topics/prefixes, starts a real API, gateway and two workers, and accepts only its local bot callback origins. It exercises fast replies with slow ACKs, increasing processing delay, a gradual rate-dependent reply delay, and fast replies selectively lost during an overload phase. `TEST_ADAPTIVE_CASE` selects one case and `TEST_ADAPTIVE_SECONDS` overrides its traffic duration. It records model snapshots and worker-slot counts for inspection. Production is not part of this test.
+
+## Paired discovery experiment
+
+The existing local harness additionally supports `TEST_ADAPTIVE_CASE=healthy-jitter`
+and `TEST_ADAPTIVE_CASE=error-boundary`, each with 50 clients, two workers at 12
+slots each, 5 ms ACKs, roughly 500 ms actual replies and two-second observation
+windows. Set `TEST_ADAPTIVE_STRATEGY=latency` or `errors` to compare the same workload.
+The error-boundary emulator returns 502 above 32 received attempts/second, temporarily
+reduces that limit to 16 between seconds 35 and 55, then restores it. Retries count
+against the emulated capacity. These are explicit simulation parameters, not inferred
+limits of the production bot. Both strategies use isolated Kafka topics and Redis
+prefixes. The healthy-jitter case has no injected overload errors.
+
+
+### Isolated comparison, 2026-12-09
+
+Both policies started at 8 requests/second with 50 closed-loop clients, two workers
+with 12 execution slots each, two-second observation windows, a 5 ms HTTP ACK and
+480–540 ms actual replies. Client round-trip measurements include OBF admission
+waiting. These are single-run emulator comparisons, not production capacity claims.
+
+| Scenario | Policy | Completed inside test window | Completed including drain | Bot 502 attempts | Client HTTP errors | Missing replies | Client p95 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Healthy, 60 s | Previous latency policy | 597 | 647 | 0 | 0 | 0 | 9,858 ms |
+| Healthy, 60 s | Error-boundary discovery | 2,737 | 2,787 | 0 | 0 | 0 | 3,172 ms |
+| Capacity 32 → 16 → 32, 90 s | Previous latency policy | 1,014 | 1,064 | 0 | 2 | 0 | 8,878 ms |
+| Capacity 32 → 16 → 32, 90 s | Error-boundary discovery | 1,429 | 1,479 | 3 | 0 | 0 | 6,847 ms |
+
+The faster controller reached an allowance of 38.15 at 28 seconds, discovered the
+32 requests/second boundary, and cut to 26.70. When capacity dropped at 35 seconds,
+it cut to 18.69 and then 13.08. All three injected 502 attempts recovered through
+existing ordered retries. The allowance then increased in smaller steps, reaching
+26.64 around 90 seconds after capacity had recovered. The healthy case eventually
+became underfed and stopped increasing; its allowance is not a measured bot capacity.
+
+Two earlier candidates failed this experiment: repeated immediate cuts collapsed
+the allowance before the previous overload burst cleared, and a one-request partial
+window produced an overconfident loss fraction. The final implementation adds a
+shared one-window admission pause after cuts and requires sufficient classified
+outcomes before loss interpolation can compound a cut. Regression tests cover both.
+
+The full suite passed 323 tests (one skipped), including actual Redis/Kafka integration.
+The focused learner/correlation suite passed 43 tests. Build, targeted lint, launcher
+and APM bootstrap checks passed. The two-input surface interpolation and per-connection
+persistence are tested separately; this emulator primarily exercises capacity/loss
+changes around a roughly 500 ms reply region. No production traffic was generated.

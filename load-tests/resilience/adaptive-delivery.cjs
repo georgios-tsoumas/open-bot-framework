@@ -37,6 +37,7 @@ async function scenario(name, options, output) {
         peak = 0,
         received = 0,
         dropped = 0,
+        rejected = 0,
         callbackErrors = 0,
         finished = false;
     const arrivals = [];
@@ -69,14 +70,29 @@ async function scenario(name, options, output) {
             received++;
             active++;
             peak = Math.max(peak, active);
+            const boundaryCapacity = options.kind === 'error-boundary' && age >= 35 && age < 55 ? 16 : options.capacity;
+            if (options.kind === 'error-boundary' && arrivals.length > boundaryCapacity) {
+                rejected++;
+                active--;
+                events.push({
+                    event: 'rejected',
+                    at: now,
+                    id: a.id,
+                    arrivalRate: arrivals.length,
+                    capacity: boundaryCapacity
+                });
+                res.writeHead(502).end('{}');
+                return;
+            }
             const overload = options.kind === 'drop' && age >= 15 && age < 40 && arrivals.length > options.capacity;
             const shouldDrop = overload && received % 2 === 0;
-            const replyMs =
-                options.kind === 'gradual'
-                    ? options.replyMs + Math.max(0, arrivals.length - options.capacity) * 12
-                    : options.kind === 'slow'
-                      ? options.replyMs + Math.max(0, active - options.capacity) * 90
-                      : options.replyMs;
+            const replyMs = ['error-boundary', 'healthy-jitter'].includes(options.kind)
+                ? options.replyMs + [0, 40, -20, 30, -10][received % 5]
+                : options.kind === 'gradual'
+                  ? options.replyMs + Math.max(0, arrivals.length - options.capacity) * 12
+                  : options.kind === 'slow'
+                    ? options.replyMs + Math.max(0, active - options.capacity) * 90
+                    : options.replyMs;
             events.push({
                 event: 'received',
                 at: now,
@@ -176,7 +192,7 @@ async function scenario(name, options, output) {
             TEST_BOT_URL: endpoint,
             TEST_BOT_CONNECTION_ID: name,
             BOT_DISPATCH_MODE: 'queued',
-            DISPATCH_CONCURRENCY: '1',
+            DISPATCH_CONCURRENCY: String(options.workers || 1),
             DISPATCH_MAX_CONCURRENCY: '12',
             DISPATCH_BUFFER_SIZE: '256',
             DISPATCH_SEND_TIMEOUT_MS: '20000',
@@ -185,9 +201,10 @@ async function scenario(name, options, output) {
             SOCKET_PORT: '0',
             JWT_EXPIRATION_SECONDS: '3600',
             BOT_ADAPTIVE_ENABLED: options.adaptive ? 'true' : 'false',
-            DISPATCH_ELASTIC_ENABLED: options.adaptive ? 'true' : 'false',
+            DISPATCH_ELASTIC_ENABLED: options.adaptive && !options.workers ? 'true' : 'false',
+            BOT_ADAPTIVE_STRATEGY: process.env.TEST_ADAPTIVE_STRATEGY || 'errors',
             BOT_ADAPTIVE_INITIAL_RATE: '8',
-            BOT_ADAPTIVE_WINDOW_MS: '1000',
+            BOT_ADAPTIVE_WINDOW_MS: String(options.windowMs || 1000),
             BOT_ADAPTIVE_REPLY_TIMEOUT_MS: '1500',
             BOT_ADAPTIVE_RETENTION_SECONDS: '600',
             DISPATCH_WORKER_RSS_LIMIT_MB: '384',
@@ -198,7 +215,7 @@ async function scenario(name, options, output) {
         allowed.add(api.url);
         const workers = await Promise.all([spawn('worker', env), spawn('worker', env)]);
         const clients = await Promise.all(
-            Array.from({ length: 20 }, async () => {
+            Array.from({ length: options.users || 20 }, async () => {
                 const conv = `adaptive-${randomUUID()}`,
                     token = jwt.sign({ bot: name, site: 'test', conv }, { expiresIn: 3600 });
                 const ws = new WebSocket(`${gateway.wsUrl}/v3/directline/conversations/${conv}/stream?t=${token}`),
@@ -300,11 +317,13 @@ async function scenario(name, options, output) {
             received,
             successfulReplies: successes,
             missingReplies: missing,
+            rejectedAttempts: rejected,
+            strategy: process.env.TEST_ADAPTIVE_STRATEGY || 'errors',
             httpErrors,
             callbackErrors,
             prematureAcks,
             peakSimulatedBotWork: peak,
-            workerMinimum: 1,
+            workerMinimum: options.workers || 1,
             workerPeak: Math.max(...concurrencies),
             workerFinal: snapshots.at(-1)?.loads?.map(x => x.worker?.concurrency),
             finalModels: models,
@@ -355,6 +374,34 @@ async function main() {
     const output = path.resolve(process.argv[2] || '/tmp/obf-adaptive');
     fs.mkdirSync(output, { recursive: true });
     const cases = [
+        [
+            'healthy-jitter',
+            {
+                kind: 'healthy-jitter',
+                adaptive: true,
+                replyMs: 500,
+                ackMs: 5,
+                capacity: 1000,
+                users: 50,
+                workers: 12,
+                windowMs: 2000,
+                seconds: 60
+            }
+        ],
+        [
+            'error-boundary',
+            {
+                kind: 'error-boundary',
+                adaptive: true,
+                replyMs: 500,
+                ackMs: 5,
+                capacity: 32,
+                users: 50,
+                workers: 12,
+                windowMs: 2000,
+                seconds: 90
+            }
+        ],
         [
             'fast-elastic',
             {
