@@ -5,7 +5,7 @@ const { NestFactory } = require('@nestjs/core');
 const { FastifyAdapter } = require('@nestjs/platform-fastify');
 const { monitorEventLoopDelay } = require('node:perf_hooks');
 const path = require('node:path');
-const dist = path.resolve(__dirname, '../../dist/src');
+const dist = path.join(process.env.OBF_TEST_DIST || path.resolve(__dirname, '../../dist'), 'src');
 const role = process.env.TEST_ROLE;
 const Module =
     role === 'gateway'

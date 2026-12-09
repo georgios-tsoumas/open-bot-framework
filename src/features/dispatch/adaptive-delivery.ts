@@ -109,7 +109,7 @@ export class AdaptiveDelivery {
         return `${this.key(data)}:request:${hash(data.activity.id!)}`;
     }
 
-    async acquire(data: AdaptiveDispatch, retried = false): Promise<number> {
+    async acquire(data: AdaptiveDispatch, retried = false, deadline = 0): Promise<number> {
         if (!this.enabled || data.activity.type === 'typing') return 0;
         if (!data.activity.id) throw new Error('Adaptive dispatch requires an activity id');
         const base = this.key(data);
@@ -129,17 +129,47 @@ export class AdaptiveDelivery {
           local raw=redis.call('GET',KEYS[1]); if not raw then raw=ARGV[1]; redis.call('SET',KEYS[1],raw,'PX',ARGV[5]) end
           local model=cjson.decode(raw)
           redis.call('ZADD',KEYS[6],now,ARGV[2]); redis.call('PEXPIRE',KEYS[6],ARGV[5])
+          -- FIFO permits across replicas. Queue entries contain only request keys,
+          -- not delivery payloads; Kafka still owns durable delivery and ordering.
+          local admission=KEYS[7]; local leases=KEYS[8]
+          local expired=redis.call('ZRANGEBYSCORE',leases,'-inf',now,'LIMIT',0,128)
+          for _,key in ipairs(expired) do
+            redis.call('ZREM',admission,key); redis.call('ZREM',leases,key)
+          end
+          local deadline=tonumber(ARGV[11]); local lease=now+tonumber(ARGV[12])
+          if deadline>0 then
+            if now>=deadline then
+              redis.call('ZREM',admission,KEYS[3]); redis.call('ZREM',leases,KEYS[3]); return 100
+            end
+            lease=math.min(lease,deadline)
+          end
+          if not redis.call('ZSCORE',admission,KEYS[3]) then
+            if redis.call('ZCARD',admission)>=tonumber(ARGV[7]) then return 100 end
+            local ticket=redis.call('HINCRBY',KEYS[2],'admissionSequence',1)
+            redis.call('ZADD',admission,ticket,KEYS[3])
+          end
+          redis.call('ZADD',leases,lease,KEYS[3])
+          redis.call('PEXPIRE',admission,tonumber(ARGV[12])*2)
+          redis.call('PEXPIRE',leases,tonumber(ARGV[12])*2)
+          redis.call('PEXPIRE',KEYS[2],ARGV[5])
+          local head=redis.call('ZRANGE',admission,0,0)[1]
+          local headLease=head and tonumber(redis.call('ZSCORE',leases,head))
+          if head and (not headLease or headLease<=now) then
+            redis.call('ZREM',admission,head); redis.call('ZREM',leases,head); return 1
+          end
           if model.errorProbe and model.errorProbe.cooldownUntil and now<model.errorProbe.cooldownUntil then
             return math.max(1,math.ceil(model.errorProbe.cooldownUntil-now))
           end
           if redis.call('ZCARD',ARGV[2]..':pending') >= tonumber(ARGV[7]) then return 100 end
           local stamp=tonumber(redis.call('HGET',KEYS[2],'stamp') or now)
           local tokens=math.min(1,tonumber(redis.call('HGET',KEYS[2],'tokens') or '1')+math.max(0,now-stamp)*model.rate/1000)
-          if tokens<1 then
+          local rank=redis.call('ZRANK',admission,KEYS[3])
+          if rank>0 or tokens<1 then
             redis.call('HSET',KEYS[2],'stamp',now,'tokens',tokens)
             redis.call('HINCRBY',KEYS[2],'denied',1); redis.call('PEXPIRE',KEYS[2],ARGV[5])
-            return math.max(1,math.ceil((1-tokens)*1000/model.rate))
+            return math.max(1,math.min(250,math.ceil((rank+1-tokens)*1000/model.rate)))
           end
+          redis.call('ZREM',admission,KEYS[3]); redis.call('ZREM',leases,KEYS[3])
           local denied=tonumber(redis.call('HGET',KEYS[2],'denied') or '0')
           redis.call('HSET',KEYS[2],'stamp',now,'tokens',tokens-1,'denied',0); redis.call('PEXPIRE',KEYS[2],ARGV[5])
           local epoch=math.floor(now/tonumber(ARGV[3])); local cohort=ARGV[2]..':cohort:'..epoch
@@ -165,13 +195,15 @@ export class AdaptiveDelivery {
           redis.call('HSET',KEYS[4],ARGV[6],KEYS[3]); redis.call('PEXPIRE',KEYS[4],ARGV[5])
           redis.call('ZADD',ARGV[2]..':pending',now+tonumber(ARGV[4]),KEYS[3]); redis.call('PEXPIRE',ARGV[2]..':pending',ARGV[5])
           return 0`,
-                6,
+                8,
                 `${base}:model`,
                 `${base}:budget`,
                 this.request(data),
                 this.correlation(data.conversationId),
                 activityStreamKey(data.conversationId),
                 `${this.root}:registry`,
+                `${base}:admission`,
+                `${base}:admission-leases`,
                 JSON.stringify(initialModel(this.initialRate)),
                 base,
                 this.windowMs,
@@ -181,7 +213,9 @@ export class AdaptiveDelivery {
                 this.maxPending,
                 String(retried),
                 this.strategy === 'errors' ? this.errorOptions.backoffPercent : 0,
-                this.errorOptions.settlingWindows
+                this.errorOptions.settlingWindows,
+                deadline,
+                2000 // Poll sleep is capped at 250 ms; a disappeared worker cannot strand the head.
             )
         );
     }
@@ -214,10 +248,13 @@ export class AdaptiveDelivery {
         if (!this.enabled || data.activity.type === 'typing') return;
         await this.redis.eval(
             `${finish}
+          redis.call('ZREM',KEYS[2],KEYS[1]); redis.call('ZREM',KEYS[3],KEYS[1])
           local raw=redis.call('GET',KEYS[1]); if not raw then return 0 end
           finish(cjson.decode(raw),KEYS[1],ARGV[1],0); return 1`,
-            1,
+            3,
             this.request(data),
+            `${this.key(data)}:admission`,
+            `${this.key(data)}:admission-leases`,
             skipped ? 'skipped' : 'failed'
         );
     }

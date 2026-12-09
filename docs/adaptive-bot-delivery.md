@@ -68,6 +68,76 @@ Redis model keys and does not migrate or erase them. `BOT_ADAPTIVE_INITIAL_RATE`
 only initializes new models, not already learned connections. No database migration,
 new queue, or additional Redis connection is required.
 
+## Fair admission during the first run
+
+Waiting requests now receive FIFO admission tickets shared by all workers for the
+same bot connection. Once a request is waiting for a permit, a newer arrival cannot
+steal the next token. Previously, poll timing determined who won each token; a live
+older request could wait indefinitely while newer requests continued to be sent.
+Increasing the initial rate or warming the model hid that starvation without fixing it.
+
+This changes permit scheduling, not the learned slope or its probes. The initial
+rate, single-token burst bound, error backoff, Retry-After handling, actual-reply
+measurement, and per-conversation delivery ordering remain in force.
+
+Tickets use two bounded Redis sorted sets on the existing command connection.
+They contain request keys, not message payloads; Kafka remains the durable delivery
+queue. Polling renews a two-second lease. Cancellation removes a ticket, and an
+expired lease or dispatch deadline lets the next waiter proceed. A stalled worker
+that returns after its lease expires joins at the back. Waiting tickets are bounded
+by `BOT_ADAPTIVE_MAX_PENDING`; their bookkeeping expires after four idle seconds.
+No database migration, new service, or additional Redis connection is required.
+All worker replicas must be upgraded for the FIFO guarantee; older workers ignore
+these tickets during a rolling update but still share the rate budget.
+
+Reproduce the admission race against real, isolated Redis:
+
+```sh
+OBF_TEST_REDIS_URI=redis://127.0.0.1:26389 TEST_EXPECT_FAIR=true \
+  node load-tests/resilience/admission-fairness.cjs
+```
+
+The fixture gives new arrivals a polling advantage at 8 permits/second. Before the
+fix, 80 new arrivals overtook an active older request, which still had no permit after
+10.227 seconds. With FIFO admission, the older request got its permit in 129 ms and
+no new arrival overtook it. `TEST_ADMISSION_MODULE` optionally selects an earlier
+compiled admission module for the before/after comparison.
+
+The `cold-ramp` scenario in `load-tests/resilience/adaptive-delivery.cjs` exercises
+real API, WebSocket, Kafka, Redis and worker code with fixture authentication and
+bot lookup (no database or S3). It starts a fresh model at 8 requests/second, uses
+five worker processes with 12 slots each, ramps 50 users over 30 seconds, rotates
+conversations after three exchanges, and runs for 60 seconds. The emulated bot ACKs
+in 5 ms and replies in 680–740 ms. Starts are aligned within the two-second Redis
+observation window to keep the first probe's timing comparable. `OBF_TEST_DIST`
+selects the same compiled build for API, gateway and workers when comparing builds.
+
+Aligned fresh-model comparison (2026-12-09, isolated helvia-private):
+
+| Measurement | Previous admission | FIFO admission |
+| --- | ---: | ---: |
+| Completed exchanges | 2,351 | 2,351 |
+| Client HTTP failures / missing replies | 0 / 0 | 0 / 0 |
+| First reply per conversation, p95 | 2,008 ms | 1,580 ms |
+| First reply per conversation, maximum | 5,627 ms | 1,724 ms |
+| First reply per user, maximum | 3,981 ms | 1,697 ms |
+| Any reply, maximum | 8,590 ms | 1,745 ms |
+| Time before the bot received a request, maximum | 7,905 ms | 1,032 ms |
+
+Two additional fresh-model runs with FIFO admission had maximum reply times of
+1,912 and 1,941 ms, with zero failures. Their workload started at a different phase
+within the observation window, delaying the first upward probe by two seconds;
+these were not used as the aligned throughput comparison above. The full API
+benchmark reproduced the long tail rather than the production ten-second cutoff;
+the separate deterministic Redis contention fixture reproduced starvation beyond
+ten seconds. These are isolated measurements, not a production latency guarantee.
+
+The capacity-drop/recovery scenario still completed 1,464 exchanges with three
+injected 502 attempts recovered through ordered retries, no client HTTP errors,
+and no missing replies. All 327 tests passed (one skipped), including shared FIFO
+admission, cancellation, stale-worker recovery, bounded waiting metadata, deadlines,
+conversation order and retry behaviour. Type checking, build and targeted lint passed.
+
 ## Measurement
 
 Immediately before dispatch, the worker records a Redis timestamp, outgoing activity ID, conversation ID and the existing publication watermark. Authenticated non-typing bot callbacks return a new publication watermark. Its Redis timestamp minus the dispatch timestamp measures the request-to-reply delay, including the bot and callback path but excluding OBF's admission queue. User echoes, replay and typing do not produce samples. Greeting/event requests are included when they produce a reply.

@@ -181,7 +181,7 @@ async function scenario(name, options, output) {
     let observer;
     try {
         await redis.ping();
-        kafka = await createTestKafka(8);
+        kafka = await createTestKafka(options.partitions || 8);
         const env = {
             ...kafka.env,
             OBF_TEST_REDIS_URI: uri,
@@ -213,26 +213,35 @@ async function scenario(name, options, output) {
         const gateway = await spawn('gateway', env);
         const api = await spawn('api', { ...env, TEST_GATEWAY_URL: gateway.wsUrl });
         allowed.add(api.url);
-        const workers = await Promise.all([spawn('worker', env), spawn('worker', env)]);
-        const clients = await Promise.all(
-            Array.from({ length: options.users || 20 }, async () => {
-                const conv = `adaptive-${randomUUID()}`,
-                    token = jwt.sign({ bot: name, site: 'test', conv }, { expiresIn: 3600 });
-                const ws = new WebSocket(`${gateway.wsUrl}/v3/directline/conversations/${conv}/stream?t=${token}`),
-                    replies = new Map();
-                sockets.push(ws);
-                ws.on('error', () => undefined);
-                ws.on('message', raw => {
-                    for (const a of JSON.parse(raw).activities || [])
-                        if (a.replyToId) replies.set(a.replyToId, Date.now());
-                });
-                await new Promise((resolve, reject) => {
-                    ws.once('open', resolve);
-                    ws.once('error', reject);
-                });
-                return { conv, token, replies };
-            })
+        const workers = await Promise.all(
+            Array.from({ length: options.workerReplicas || 2 }, () => spawn('worker', env))
         );
+        const openClient = async () => {
+            const conv = `adaptive-${randomUUID()}`,
+                token = jwt.sign({ bot: name, site: 'test', conv }, { expiresIn: 3600 });
+            const ws = new WebSocket(`${gateway.wsUrl}/v3/directline/conversations/${conv}/stream?t=${token}`),
+                replies = new Map();
+            sockets.push(ws);
+            ws.on('error', () => undefined);
+            ws.on('message', raw => {
+                for (const a of JSON.parse(raw).activities || []) if (a.replyToId) replies.set(a.replyToId, Date.now());
+            });
+            await new Promise((resolve, reject) => {
+                ws.once('open', resolve);
+                ws.once('error', reject);
+            });
+            return { conv, token, replies, ws };
+        };
+        const clients = options.rampSeconds
+            ? Array.from({ length: options.users || 20 }, () => null)
+            : await Promise.all(Array.from({ length: options.users || 20 }, openClient));
+        // Match workload phase within Redis observation windows for paired cold-start comparisons.
+        if (options.windowPhaseMs !== undefined) {
+            const time = await redis.time();
+            const now = Number(time[0]) * 1000 + Math.floor(Number(time[1]) / 1000);
+            const windowMs = Number(env.BOT_ADAPTIVE_WINDOW_MS);
+            await sleep((options.windowPhaseMs - (now % windowMs) + windowMs) % windowMs);
+        }
         let polling = false;
         observer = setInterval(() => {
             if (polling) return;
@@ -266,11 +275,25 @@ async function scenario(name, options, output) {
             missing = 0,
             httpErrors = 0,
             prematureAcks = 0;
-        const rtts = [];
+        const rtts = [],
+            exchanges = [];
         await Promise.all(
-            clients.map(async client => {
-                let first = true;
+            clients.map(async (client, index) => {
+                if (options.rampSeconds) await sleep((index * options.rampSeconds * 1000) / clients.length);
+                if (!client) client = await openClient();
+                let first = true,
+                    sequence = 0;
                 while (Date.now() < end) {
+                    if (
+                        options.messagesPerConversation &&
+                        sequence &&
+                        sequence % options.messagesPerConversation === 0
+                    ) {
+                        client.ws.close();
+                        client = await openClient();
+                        first = true;
+                    }
+                    const firstInConversation = first;
                     const begin = Date.now();
                     const response = await fetch(`${api.url}/v3/directline/conversations/${client.conv}/activities`, {
                         method: 'POST',
@@ -284,9 +307,18 @@ async function scenario(name, options, output) {
                         signal: AbortSignal.timeout(25000)
                     });
                     first = false;
+                    const ackAt = Date.now();
                     const value = await response.json();
                     if (!response.ok) {
                         httpErrors++;
+                        exchanges.push({
+                            index,
+                            sequence: sequence++,
+                            firstInConversation,
+                            begin,
+                            ackAt,
+                            status: response.status
+                        });
                         await sleep(50);
                         continue;
                     }
@@ -298,7 +330,29 @@ async function scenario(name, options, output) {
                     if (client.replies.has(value.id)) {
                         successes++;
                         rtts.push(client.replies.get(value.id) - begin);
-                    } else missing++;
+                        exchanges.push({
+                            index,
+                            sequence: sequence++,
+                            firstInConversation,
+                            begin,
+                            ackAt,
+                            replyAt: client.replies.get(value.id),
+                            status: response.status,
+                            id: value.id
+                        });
+                    } else {
+                        missing++;
+                        exchanges.push({
+                            index,
+                            sequence: sequence++,
+                            firstInConversation,
+                            begin,
+                            ackAt,
+                            status: response.status,
+                            id: value.id,
+                            missingReply: true
+                        });
+                    }
                 }
             })
         );
@@ -314,6 +368,7 @@ async function scenario(name, options, output) {
         const result = {
             name,
             ...options,
+            actualWindowPhaseMs: start % Number(env.BOT_ADAPTIVE_WINDOW_MS),
             received,
             successfulReplies: successes,
             missingReplies: missing,
@@ -340,7 +395,10 @@ async function scenario(name, options, output) {
         assert.equal(callbackErrors, 0);
         assert.equal(prematureAcks, 0);
         fs.writeFileSync(path.join(output, `${name}.json`), JSON.stringify(result, null, 2));
-        fs.writeFileSync(path.join(output, `${name}-trace.json`), JSON.stringify({ snapshots, events, rtts }));
+        fs.writeFileSync(
+            path.join(output, `${name}-trace.json`),
+            JSON.stringify({ snapshots, events, rtts, exchanges })
+        );
         console.log(JSON.stringify(result));
         return result;
     } finally {
@@ -374,6 +432,25 @@ async function main() {
     const output = path.resolve(process.argv[2] || '/tmp/obf-adaptive');
     fs.mkdirSync(output, { recursive: true });
     const cases = [
+        [
+            'cold-ramp',
+            {
+                kind: 'healthy-jitter',
+                adaptive: true,
+                replyMs: 700,
+                ackMs: 5,
+                capacity: 1000,
+                users: 50,
+                workers: 12,
+                workerReplicas: 5,
+                partitions: 32,
+                windowMs: 2000,
+                rampSeconds: 30,
+                windowPhaseMs: 750,
+                messagesPerConversation: 3,
+                seconds: 60
+            }
+        ],
         [
             'healthy-jitter',
             {
