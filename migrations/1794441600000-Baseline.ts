@@ -1,7 +1,7 @@
 import { MigrationInterface, QueryRunner, Table, TableColumnOptions } from 'typeorm';
 
 /**
- * Baseline: the schema TypeORM `synchronize` built for the entities as of HAP-645 (OpenBot,
+ * Baseline: the schema TypeORM `synchronize` built for the initial entities (OpenBot,
  * OpenBotSecret, WebChatChannel). Frozen on purpose; later schema changes get their own migrations.
  *
  * Works on Postgres (prod) and MySQL (local dev). Every table is created with `ifNotExist`, so on a

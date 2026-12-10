@@ -121,7 +121,7 @@ flowchart LR
 1. **Token.** Your server exchanges a Web Chat channel secret for a short-lived Direct Line JWT (`POST /v3/directline/tokens/generate`). The token is bound to a bot, a channel and a new conversation ID.
 2. **Send.** The client posts an activity. The API assigns an ordered activity ID (`<conversationId>|<sequence>`) from a Redis counter, admits the send against a shared pending limit, and produces a record to Kafka keyed by conversation ID.
 3. **Ordered dispatch.** Kafka routes each conversation to one partition. Inside the worker a bounded scheduler keeps a FIFO lane per conversation, so only the head of each lane occupies a bot-call slot while other conversations proceed in parallel. Offsets are committed only through a contiguous prefix of completed records, and a Redis ownership token guards each conversation across workers. See [Kafka dispatch](docs/obf-v2-kafka.md).
-4. **Acknowledgement contract.** The worker POSTs the activity to the bot. When the bot returns 2xx, the worker stores a terminal receipt and publishes a completion notification; the waiting API request returns `200 {"id": "..."}` and the user's message is echoed to the stream. Bot errors, timeouts and unconfirmed deliveries return `502 {"error": {"code": "BotError", ...}}`. Queue admission alone never produces a success. See [the acknowledgement comparison](docs/obf-v2-ack-comparison.md).
+4. **Acknowledgement contract.** The worker POSTs the activity to the bot. When the bot returns 2xx, the worker stores a terminal receipt and publishes a completion notification; the waiting API request returns `200 {"id": "..."}` and the user's message is echoed to the stream. Bot errors, timeouts and unconfirmed deliveries return `502 {"error": {"code": "BotError", ...}}`. Queue admission alone never produces a success. See [Kafka dispatch](docs/obf-v2-kafka.md#direct-line-contract).
 5. **Retries.** `429`, `5xx` and transient transport failures are retried in order with equal-jitter exponential backoff, within the original send deadline. Delivery is at-least-once, so a bot can see duplicates; the activity ID is sent as an `Idempotency-Key` header on every attempt. See [ordered delivery retries](docs/obf-delivery-retries.md).
 6. **Backpressure.** An optional token bucket per bot endpoint is shared by all workers through Redis, and bot `429`/`503` responses trigger a shared cooldown. See [dispatch backpressure](docs/obf-dispatch-backpressure.md).
 7. **Adaptive admission (experimental).** When `BOT_ADAPTIVE_ENABLED=true`, OBF probes and learns a per-connection sending rate from actual reply delay and failure fraction, and grants waiting requests FIFO admission tickets across workers. See [adaptive bot delivery](docs/adaptive-bot-delivery.md).
@@ -163,7 +163,7 @@ flowchart LR
 ├── .github/                    # CI workflows and Dependabot configuration
 ├── Dockerfile                  # Multi-stage build: client, server, slim runtime
 ├── docker-compose.yml          # App container + PostgreSQL + Redis
-├── .env.example                # OBF 2.0 settings with defaults
+├── .env.example                # Configuration template: copy to .env.local or .env
 └── ormconfig.ts                # TypeORM CLI data source for migration scripts
 ```
 
@@ -222,7 +222,8 @@ docker run -d --name obf-kafka -p 127.0.0.1:19092:19092 \
 
 docker run -d --name obf-minio -p 127.0.0.1:9000:9000 -p 127.0.0.1:9001:9001 \
   minio/minio server /data --console-address :9001
-# Then create the bucket you will set as STORAGE_BUCKET (for example via the console on :9001).
+# Then create the bucket `obf` (the STORAGE_BUCKET default), for example via the console on :9001.
+# The default MinIO credentials match STORAGE_ACCESS_KEY / STORAGE_SECRET_KEY in .env.example.
 ```
 
 </details>
@@ -236,44 +237,22 @@ node scripts/provision-local-kafka.cjs
 
 ### 3. Configure
 
-Configuration is read from the process environment, then `.env.local`, then `.env` (earlier sources win). `.env.local` is git-ignored, so put your settings there:
+Configuration is read from the process environment, then `.env.local`, then `.env` (earlier sources win). Both files are git-ignored. Copy the template:
 
 ```bash
 cp .env.example .env.local
 ```
 
-Then add the core settings that `.env.example` does not cover. Generate the admin password hash with the bundled `bcrypt` package:
+Its defaults match the local services from step 2, including `DIRECTLINE_HOST=http://127.0.0.1:1986` and `DIRECTLINE_SOCKET_URL=ws://127.0.0.1:1992`. Set the two secrets before the first start. `ADMIN_PASSWORD` is a bcrypt hash; generate it with the bundled `bcrypt` package:
 
 ```bash
 node -e "console.log(require('bcrypt').hashSync(process.argv[1], 10))" 'choose-a-password'
 ```
 
 ```dotenv
-# Public URLs. DIRECTLINE_HOST must be reachable by the bot; DIRECTLINE_SOCKET_URL by clients.
-DIRECTLINE_HOST=http://127.0.0.1:1986
-DIRECTLINE_SOCKET_URL=ws://127.0.0.1:1992
-
-# Auth. Keep JWT_SECRET identical on every replica.
-JWT_SECRET=replace-with-a-long-random-string
-ADMIN_USERNAME=admin
-ADMIN_PASSWORD=<bcrypt hash from the command above>
-
-# Database
-TYPEORM_CONNECTION=postgres
-TYPEORM_HOST=127.0.0.1
-TYPEORM_PORT=5432
-TYPEORM_USERNAME=postgres
-TYPEORM_PASSWORD=postgres
-TYPEORM_DATABASE=obf
-
-# Redis
-REDIS_URI=redis://127.0.0.1:6379
-
-# S3-compatible storage
-STORAGE_ENDPOINT=http://127.0.0.1:9000
-STORAGE_BUCKET=obf
-STORAGE_ACCESS_KEY=<access key>
-STORAGE_SECRET_KEY=<secret key>
+JWT_SECRET=<a long random string; identical on every replica>
+# Single quotes keep the $ characters in the hash literal (Docker Compose interpolates unquoted values).
+ADMIN_PASSWORD='<bcrypt hash from the command above>'
 ```
 
 See [Configuration](#configuration) for every setting.
@@ -392,7 +371,7 @@ The client receives a `streamUrl` built from `DIRECTLINE_SOCKET_URL`, so that UR
 
 `docker-compose.yml` builds the image and runs one application container (all three roles) with PostgreSQL 16 and Redis 7. **Kafka and object storage are not included**; point the container at existing ones.
 
-Compose reads `.env` (not `.env.local`) and requires `KAFKA_BROKERS`, `KAFKA_DISPATCH_TOPIC`, `DIRECTLINE_HOST` and `DIRECTLINE_SOCKET_URL`. Every advertised Kafka broker address must be reachable from inside the container, so `localhost` brokers on the host will not work.
+Compose reads `.env` (not `.env.local`), so create it from the template with `cp .env.example .env` and set `JWT_SECRET` and `ADMIN_PASSWORD` as in step 3. Compose overrides the database, Redis and port settings for its own containers. Point `KAFKA_BROKERS` and `STORAGE_ENDPOINT` at addresses reachable from inside the container: the `localhost` and `127.0.0.1` defaults refer to the container itself, and every advertised Kafka broker address must be reachable too. `KAFKA_BROKERS`, `KAFKA_DISPATCH_TOPIC`, `DIRECTLINE_HOST` and `DIRECTLINE_SOCKET_URL` are required.
 
 ```bash
 docker compose up --build
@@ -402,7 +381,7 @@ The API is published on port `1986` and WebSockets on `1992`. The container heal
 
 ## Configuration
 
-The tables list the most important settings. Defaults are the values used by the code when a variable is unset. [`.env.example`](.env.example) contains the OBF 2.0 settings with comments; [docs/obf-v2-production.md](docs/obf-v2-production.md) has recommended production values.
+The tables list the most important settings. Defaults are the values used by the code when a variable is unset. [`.env.example`](.env.example) contains every setting with comments; [docs/obf-v2-production.md](docs/obf-v2-production.md) has recommended production values.
 
 <details open>
 <summary><strong>Core, auth and public URLs</strong></summary>
@@ -653,17 +632,13 @@ Use disposable Redis and Kafka instances; the harness creates and deletes its ow
 | --- | --- |
 | [obf-stack-deployment.md](docs/obf-stack-deployment.md) | Operator guide: one container with three roles, startup and shutdown, ports, health endpoints, logging, APM, Kubernetes and autoscaling. |
 | [obf-v2-production.md](docs/obf-v2-production.md) | Production sizing, replica layout, recommended settings, Kafka and Redis configuration. |
-| [obf-v2-kafka.md](docs/obf-v2-kafka.md) | Kafka dispatch design: acknowledgement contract, ordering, parallelism, ownership and local startup. |
+| [obf-v2-kafka.md](docs/obf-v2-kafka.md) | Kafka dispatch design: acknowledgement contract, ordering, parallelism, ownership, local startup and benchmark results. |
 | [obf-delivery-retries.md](docs/obf-delivery-retries.md) | Ordered at-least-once retry policy and its settings. |
 | [obf-dispatch-backpressure.md](docs/obf-dispatch-backpressure.md) | Shared per-endpoint rate limits, `429`/`503` cooldowns and faster acknowledgements. |
 | [adaptive-bot-delivery.md](docs/adaptive-bot-delivery.md) | Experimental learned per-connection rate control, FIFO admission and elastic workers. |
-| [multi-instance.md](docs/multi-instance.md) | Cross-replica delivery, activity IDs, watermarks and replay rules. |
+| [multi-instance.md](docs/multi-instance.md) | Cross-replica delivery, activity IDs, watermarks, replay rules and gateway socket limits. |
 | [dummy-responses.md](docs/dummy-responses.md) | The testing-only void endpoint and dummy bot replies. |
 | [security-maintenance.md](docs/security-maintenance.md) | Dependency auditing, Dependabot, runtime upgrade notes and temporary overrides. |
-| [obf-v2-kafka-experiment.md](docs/obf-v2-kafka-experiment.md) | Load test results for the Kafka dispatch path compared with earlier designs. |
-| [obf-v2-ack-comparison.md](docs/obf-v2-ack-comparison.md) | Historical: acknowledgement contract restoration and the BullMQ comparison that led to Kafka. |
-| [obf-v2-local.md](docs/obf-v2-local.md) | Historical: the earlier BullMQ-based local setup. |
-| [websocket-resilience-experiment.md](docs/websocket-resilience-experiment.md) | Historical: experiments on slow bot acknowledgements and slow WebSocket readers. |
 | [load-tests/resilience/README.md](load-tests/resilience/README.md) | How to run the load and resilience harness and read its output. |
 
 ## Contributing

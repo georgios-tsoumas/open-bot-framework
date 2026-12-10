@@ -112,7 +112,7 @@ in 5 ms and replies in 680–740 ms. Starts are aligned within the two-second Re
 observation window to keep the first probe's timing comparable. `OBF_TEST_DIST`
 selects the same compiled build for API, gateway and workers when comparing builds.
 
-Aligned fresh-model comparison (2026-12-09, isolated helvia-private):
+Aligned fresh-model comparison (local benchmark on an isolated host):
 
 | Measurement | Previous admission | FIFO admission |
 | --- | ---: | ---: |
@@ -128,7 +128,7 @@ Two additional fresh-model runs with FIFO admission had maximum reply times of
 1,912 and 1,941 ms, with zero failures. Their workload started at a different phase
 within the observation window, delaying the first upward probe by two seconds;
 these were not used as the aligned throughput comparison above. The full API
-benchmark reproduced the long tail rather than the production ten-second cutoff;
+benchmark reproduced the long tail rather than a full ten-second client timeout;
 the separate deterministic Redis contention fixture reproduced starvation beyond
 ten seconds. These are isolated measurements, not a production latency guarantee.
 
@@ -193,11 +193,11 @@ windows. Set `TEST_ADAPTIVE_STRATEGY=latency` or `errors` to compare the same wo
 The error-boundary emulator returns 502 above 32 received attempts/second, temporarily
 reduces that limit to 16 between seconds 35 and 55, then restores it. Retries count
 against the emulated capacity. These are explicit simulation parameters, not inferred
-limits of the production bot. Both strategies use isolated Kafka topics and Redis
+limits of any real bot. Both strategies use isolated Kafka topics and Redis
 prefixes. The healthy-jitter case has no injected overload errors.
 
 
-### Isolated comparison, 2026-12-09
+### Isolated comparison
 
 Both policies started at 8 requests/second with 50 closed-loop clients, two workers
 with 12 execution slots each, two-second observation windows, a 5 ms HTTP ACK and

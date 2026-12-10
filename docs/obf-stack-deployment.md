@@ -1,4 +1,4 @@
-# DevOps handoff: one OBF pod, one container, three roles
+# Stack deployment: one OBF pod, one container, three roles
 
 The supported deployment unit is the **complete OBF stack**. Each pod runs one container containing a small Node supervisor and three separate Node child processes: API, Kafka dispatch worker and WebSocket gateway. Scaling the Deployment adds complete stacks. No separate worker or gateway pods are required.
 
@@ -192,7 +192,7 @@ spec:
     kind: Deployment
     name: open-bot-framework
   minReplicas: 3
-  maxReplicas: 6  # Example operational budget; confirm with DevOps.
+  maxReplicas: 6  # Example operational budget; size for your cluster.
   metrics:
     - type: Pods
       pods:
@@ -220,7 +220,7 @@ This is a proposed starting policy, not a deployed or production-tuned HPA. Keep
 
 ## Configuration additions
 
-Merge the root [.env.example](../.env.example) into existing configuration, preserving credentials and public URLs. In addition to Kafka settings, the supervisor adds:
+Start from the root [.env.example](../.env.example), which lists every setting, and supply real credentials and public URLs from your secret store. In addition to Kafka settings, the supervisor uses:
 
 ```dotenv
 API_PORT=1986
@@ -241,4 +241,4 @@ The launcher sets OBF_STACK_MODE and OBF_SUPERVISED internally; do not override 
 
 The packaged image was tested with real local PostgreSQL, Redis and Kafka, the emulated bot and Microsoft DirectLineJS. Checks include exact acknowledgement/error behavior, aggregate load at the socket cap, admission versus readiness, a SIGSTOP/SIGCONT worker hang, and SIGTERM during an active send that still receives its acknowledgement before shutdown. Launcher tests separately cover child death, forced shutdown, missing production URLs and port collisions.
 
-This work does not install Kubernetes resources, enable HPA or alter Helvia infrastructure. DevOps must apply the pod/probe/metrics configuration and validate it in develop before production.
+This repository does not install Kubernetes resources or enable an HPA. Apply the pod, probe and metrics configuration in your own manifests and validate it in a staging environment before production.
