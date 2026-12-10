@@ -11,7 +11,8 @@ const Redis = require('ioredis');
 const WebSocket = require('ws');
 const { createTestKafka } = require('./test-kafka.cjs');
 const { SilentOverload, profileFromEnv } = require('./silent-overload.cjs');
-const { fiveMinutePhases, validateSchedule, phaseAt } = require('./load-schedule.cjs');
+const { TailOverload } = require('./tail-overload.cjs');
+const { fiveMinutePhases, rollercoasterPhases, validateSchedule, phaseAt } = require('./load-schedule.cjs');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const until = async (fn, timeout = 20000) => {
     const end = Date.now() + timeout;
@@ -45,6 +46,7 @@ async function scenario(name, options, output) {
         finished = false;
     const arrivals = [];
     const silentOverload = options.kind === 'silent-overload' ? new SilentOverload(options.silentProfile) : null;
+    const tailOverload = options.kind === 'tail-overload' ? new TailOverload(options.tailProfile) : null;
     const schedule = (fn, ms) => {
         const timer = setTimeout(() => {
             timers.delete(timer);
@@ -55,6 +57,11 @@ async function scenario(name, options, output) {
     const botToken = jwt.sign({ sub: 'emulated-bot' }, { expiresIn: 3600 });
     const bot = http.createServer(async (req, res) => {
         if (req.url === '/health') {
+            if (tailOverload) {
+                const health = tailOverload.health(Date.now());
+                res.writeHead(health.status, { 'content-type': 'application/json' }).end(JSON.stringify(health));
+                return;
+            }
             res.end('ok');
             return;
         }
@@ -91,6 +98,7 @@ async function scenario(name, options, output) {
             const overload = options.kind === 'drop' && age >= 15 && age < 40 && arrivals.length > options.capacity;
             const silent = silentOverload?.observe(arrivals.length);
             const llm = !!options.llmEvery && received % options.llmEvery === options.llmEvery - 1;
+            const tail = tailOverload?.receive(now, { llm });
             const shouldDrop = !llm && (silent ? silent.shouldDrop : overload && received % 2 === 0);
             const normalReplyMs = silent
                 ? silent.replyMs
@@ -101,7 +109,11 @@ async function scenario(name, options, output) {
                     : options.kind === 'slow'
                       ? options.replyMs + Math.max(0, active - options.capacity) * 90
                       : options.replyMs;
-            const replyMs = llm ? Math.max(normalReplyMs, 10000 + (received % 3) * 1000) : normalReplyMs;
+            const replyMs = tail
+                ? tail.replyMs
+                : llm
+                  ? Math.max(normalReplyMs, 10000 + (received % 3) * 1000)
+                  : normalReplyMs;
             events.push({
                 event: 'received',
                 at: now,
@@ -111,6 +123,7 @@ async function scenario(name, options, output) {
                 replyMs,
                 shouldDrop,
                 llm,
+                ...(tail ? { tail: tail.tail, deepTail: tail.deepTail } : {}),
                 ...(silent ? { lossFraction: silent.lossFraction, tail: silent.tail } : {})
             });
             schedule(() => {
@@ -167,6 +180,7 @@ async function scenario(name, options, output) {
                     })
                     .finally(() => {
                         active--;
+                        if (tail) tailOverload.complete(tail.id, Date.now());
                     });
             }, replyMs);
         } catch (error) {
@@ -279,6 +293,15 @@ async function scenario(name, options, output) {
                 );
                 const modelKeys = await redis.keys(`${prefix}:adaptive:v1:bot:*:model`);
                 const models = modelKeys.length ? (await redis.mget(...modelKeys)).map(v => JSON.parse(v)) : [];
+                // Observe a real HTTP probe, but never feed its synthetic state
+                // into OBF. The controller must learn from normal traffic only.
+                let botHealth;
+                if (tailOverload) {
+                    const response = await fetch(`http://127.0.0.1:${bot.address().port}/health`, {
+                        signal: AbortSignal.timeout(2000)
+                    });
+                    botHealth = { ...(await response.json()), httpStatus: response.status };
+                }
                 const elapsedSeconds = (Date.now() - start) / 1000;
                 const phase = options.loadPhases ? phaseAt(options.loadPhases, elapsedSeconds) : undefined;
                 if (options.loadPhases && (phase?.startSeconds ?? 'drain') !== lastPhase) {
@@ -298,7 +321,9 @@ async function scenario(name, options, output) {
                             dropped,
                             rate: models[0]?.rate,
                             controllerFailures: models[0]?.failures,
-                            controllerReplyMs: models[0]?.previousReplyMs
+                            controllerReplyMs: models[0]?.previousReplyMs,
+                            guardRetreats: models[0]?.guard?.retreats,
+                            botHealth
                         })
                     );
                 }
@@ -308,6 +333,7 @@ async function scenario(name, options, output) {
                     targetUsers: options.loadPhases ? (phase?.users ?? 0) : options.users || 20,
                     loads,
                     models,
+                    ...(botHealth ? { botHealth } : {}),
                     received,
                     dropped
                 });
@@ -442,6 +468,18 @@ async function scenario(name, options, output) {
             rejectedAttempts: rejected,
             droppedReplies: dropped,
             legitimateLlmRequests: events.filter(e => e.event === 'received' && e.llm).length,
+            ...(tailOverload
+                ? {
+                      tailProfile: tailOverload.profile,
+                      overloadTailRequests: events.filter(e => e.event === 'received' && e.tail).length,
+                      botHealthFailures: snapshots.filter(s => s.botHealth && !s.botHealth.ready).length,
+                      botHealthProbeErrors: snapshots.filter(s => !s.botHealth).length,
+                      firstBotHealthFailureSeconds:
+                          snapshots.find(s => s.botHealth && !s.botHealth.ready)?.seconds ?? null,
+                      botHealthRecovered: snapshots.at(-1)?.botHealth?.ready === true,
+                      protectionPassed: snapshots.length > 0 && snapshots.every(s => s.botHealth?.ready === true)
+                  }
+                : {}),
             maxObservedArrivalRate: events.reduce((max, e) => Math.max(max, e.arrivalRate || 0), 0),
             strategy: process.env.TEST_ADAPTIVE_STRATEGY || 'errors',
             httpErrors,
@@ -506,6 +544,22 @@ async function scenario(name, options, output) {
                 );
             }
         }
+        if (tailOverload) {
+            assert.equal(dropped, 0, 'This profile must not manufacture missing replies');
+            assert.equal(rejected, 0, 'All emulator ACKs must remain successful');
+            assert.equal(missing, 0, 'Slow replies must still arrive');
+            assert.equal(httpErrors, 0);
+            assert.equal(events.filter(e => e.event === 'reply' && e.status < 300).length, received);
+            assert(
+                snapshots.some(s => s.botHealth),
+                'HTTP health probes must be recorded'
+            );
+            assert.equal(result.botHealthProbeErrors, 0, 'Missing health observations cannot count as protection');
+            assert(result.botHealthRecovered, 'Emulated health must recover after draining');
+            // An unhealthy sample is an experimental controller failure, not a
+            // harness failure. Preserve protectionPassed=false in the evidence.
+            if (options.healthyControl) assert(result.protectionPassed, 'Healthy LLM control must stay ready');
+        }
         assert.equal(callbackErrors, 0);
         assert.equal(prematureAcks, 0);
         console.log(JSON.stringify(result));
@@ -541,6 +595,35 @@ async function main() {
     const output = path.resolve(process.argv[2] || '/tmp/obf-adaptive');
     fs.mkdirSync(output, { recursive: true });
     const cases = [
+        ...[
+            ['minority-tail-overload', 0, false],
+            ['minority-tail-with-llm', 10, false],
+            ['healthy-minority-llm', 10, true],
+            ['rollercoaster-tail-with-llm', 10, false]
+        ].map(([name, llmEvery, healthyControl]) => [
+            name,
+            {
+                kind: 'tail-overload',
+                adaptive: true,
+                ackMs: 5,
+                replyMs: 800,
+                tailProfile: healthyControl ? { pressureRps: 10000 } : {},
+                healthyControl,
+                llmEvery,
+                users: 100,
+                workers: 12,
+                workerReplicas: 5,
+                partitions: 32,
+                windowMs: 2000,
+                ...(name === 'rollercoaster-tail-with-llm' ? { loadPhases: rollercoasterPhases } : { rampSeconds: 10 }),
+                messagesPerConversation: 3,
+                initialRate: 78,
+                replyTimeoutMs: 30000,
+                clientReplyWaitMs: 31000,
+                seconds: name === 'rollercoaster-tail-with-llm' ? 300 : 60,
+                idleSeconds: 8
+            }
+        ]),
         [
             'varying-llm-overload',
             {
