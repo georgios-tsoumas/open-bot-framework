@@ -1,3 +1,4 @@
+import { OperationsData } from '@/types/dashboard';
 import axios, { AxiosInstance } from 'axios';
 import { OpenBot, OpenBotSecret, WebChatChannel, PaginatedResponse, LoginResponse } from '@/types';
 
@@ -56,6 +57,11 @@ class ApiClient {
   logout(): void {
     this.clearToken();
     this.onUnauthorized?.();
+  }
+
+  async getDashboard(botId: string | undefined, minutes: number, signal?: AbortSignal): Promise<OperationsData> {
+    const response = await this.client.get('/api/dashboard', { params: { botId, minutes }, signal, timeout: 10000 });
+    return response.data;
   }
 
   async getOpenBots(page: number = 0, pageSize: number = 10): Promise<PaginatedResponse<OpenBot>> {

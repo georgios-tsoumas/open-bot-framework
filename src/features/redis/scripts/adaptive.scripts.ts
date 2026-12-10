@@ -1,7 +1,8 @@
+import { adaptiveDecision } from './adaptive-telemetry';
 // Atomic Redis operations. Keep policy decisions in the TypeScript services.
 const clock = `local t=redis.call('TIME'); local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000);`;
 // All terminal outcomes update the cohort once, including missing actual replies.
-const finish = `
+const finish = `${adaptiveDecision}
 local function finish(marker,key,outcome,latency)
   local raw=redis.call('GET',marker.cohort)
   if raw then
@@ -16,11 +17,14 @@ local function finish(marker,key,outcome,latency)
     else c.failed=c.failed+1 end
     redis.call('SET',marker.cohort,cjson.encode(c),'PX',marker.ttl)
   end
-  if marker.guard and outcome=='ok' then
+  if marker.guard then
     local t=redis.call('TIME'); local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000)
     local sk=marker.base..':signal:'..math.floor(now/marker.windowMs)
-    redis.call('HINCRBY',sk,'ok',1)
-    redis.call('HINCRBY',sk,'b'..math.max(1,math.min(128,math.ceil(latency/250))),1)
+    redis.call('HINCRBY',sk,outcome,1)
+    if outcome=='ok' then
+      redis.call('HINCRBYFLOAT',sk,'latencySum',latency)
+      redis.call('HINCRBY',sk,'b'..math.max(1,math.min(128,math.ceil(latency/250))),1)
+    end
     redis.call('PEXPIRE',sk,marker.windowMs*32)
   end
   if marker.generationKey then
@@ -51,6 +55,7 @@ local function finish(marker,key,outcome,latency)
             r.invalidatedWindow=p.changedWindow; r.candidateWindows=0; r.healthyWindows=0; r.freshEvidenceReplies=0; r.lastEvidenceOk=0; r.mode='hold'
             r.drainRequired=true; r.drainHealthyWindows=0
           end
+          recordDecision(marker.base..':model',cjson.decode(rawModel),model)
           redis.call('SET',marker.base..':model',cjson.encode(model),'PX',marker.ttl)
         end
       end
@@ -211,8 +216,9 @@ export const readCohort = `${clock}${finish}
                       end
                       return {model}`;
 
-export const commitCohort = `
+export const commitCohort = `${adaptiveDecision}
                       if redis.call('GET',KEYS[1])~=ARGV[1] or redis.call('GET',KEYS[2])~=ARGV[2] then return 0 end
+                      recordDecision(KEYS[1],ARGV[1],ARGV[3])
                       redis.call('SET',KEYS[1],ARGV[3],'PX',ARGV[4]); redis.call('DEL',KEYS[2]); redis.call('ZREM',KEYS[3],KEYS[2]); return 1`;
 
 export const readPressure = `${clock}
@@ -278,5 +284,6 @@ export const readPressure = `${clock}
           o.generationStartedAt=tonumber(values[5]) or 0
           return {raw,cjson.encode(o)}`;
 
-export const commitModel = `if redis.call('GET',KEYS[1])~=ARGV[1] then return 0 end
+export const commitModel = `${adaptiveDecision}if redis.call('GET',KEYS[1])~=ARGV[1] then return 0 end
+             recordDecision(KEYS[1],ARGV[1],ARGV[2])
              redis.call('SET',KEYS[1],ARGV[2],'PX',ARGV[3]); return 1`;

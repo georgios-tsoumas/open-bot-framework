@@ -1,0 +1,99 @@
+# Operations dashboard
+
+The admin UI opens at `/dashboard`. It includes per-connection adaptive delivery
+charts, a controller decision timeline and fleet capacity. Bot connections,
+credentials and WebChat remain available through the navigation.
+
+No additional environment variables, database migrations, Redis clients or
+infrastructure are required. Build with `npm run build:all` and launch with
+`npm run start:prod`. Each API process publishes its local stack sample every
+five seconds. Adaptive history requires `BOT_ADAPTIVE_ENABLED=true`; the normal
+error strategy and enabled guard provide the completion-window measurements.
+Whole-pod capacity requires the stack launcher (`OBF_STACK_MODE=1`).
+
+## Reading the graphs
+
+- **Adaptive throughput:** the shared per-connection allowance, actual sends and
+  correlated bot replies per second. These are not multiplied by replica count.
+- **Reply latency:** dispatch to the actual reply, not HTTP acknowledgement or
+  client round-trip time. Average and histogram p95 include legitimate LLM waits.
+  The p95 is an upper bucket boundary at 250 ms resolution; the final bucket
+  combines delays of 32 seconds and longer.
+- **Backpressure:** healthy-profile expected slow replies, observed slow replies
+  across the full backlog, and requests waiting for adaptive admission.
+- **Outstanding work:** replies still pending, probe exposure and its budget.
+  Outstanding requests are not reported as failed before their deadlines.
+- **Failures:** terminal failure or missing-reply observations per second and
+  percentage of classified completions. Excluded ambiguous/retried observations
+  appear separately. This is not a count of every HTTP retry attempt.
+- **Controller:** recovery mode, latest reason, verified capacity and its
+  freshness, consecutive warnings, drain confirmations and upward-probe hold.
+- **Decisions:** every winning rate change, including immediate failed-reply
+  backoffs, records the previous/next allowance and available pressure evidence.
+  Reductions are displayed separately from delivery failures.
+- **Fleet:** average and peak pod load, elastic slots, active tasks, bot HTTP
+  calls, throttled/retrying tasks, sockets, buffering, RSS and CPU cores. A pod's
+  load is its highest capacity ratio, matching `/health/load`; the average is
+  the mean across fresh reporting pods. These are capacity samples, not a
+  Kubernetes readiness or restart monitor.
+
+Rates, failure fraction and latency use the three most recent complete adaptive
+windows (six seconds with defaults), sampled every five seconds. They are
+rolling observations, not additive event totals. Cohort learning and HTTP ACK
+semantics are unchanged by this instrumentation.
+
+## Scope, storage and freshness
+
+The existing `DISPATCH_PREFIX` separates environments. The API reads shared
+connection models directly. A short Redis sampling lease and deterministic
+five-second stream IDs prevent duplicate history when APIs run in several pods.
+Decision recording runs inside the existing model CAS/terminal-outcome scripts,
+so a losing writer cannot record a duplicate decision. The separate telemetry
+helper stores a whitelist of numeric/control metadata, never activities,
+conversation IDs, bot endpoints or credentials.
+
+Per connection: at most 720 history samples and 300 decision events. Fleet
+history also has a 720-sample bound. Streams expire one hour after their last
+write; reads filter by the selected 5, 15 or 60 minute window. This is an
+operational rolling view, not a long-term monitoring archive. Redis eviction or
+restart can remove history according to the existing Redis persistence policy.
+
+Pod entries remain visible for up to 60 seconds; entries older than 15 seconds
+are excluded from totals. Missing peer measurements are `null`, never zero.
+The shared pending-dispatch counter is taken from the most recent available
+sample, never summed across replicas. The controller's observation timestamp
+is retained separately from the dashboard's fetch timestamp. Gaps in chart
+history are not joined across intervals longer than 15 seconds.
+
+Sampling and the picker are bounded to 500 connections, ordered by handle;
+the fleet registry read is bounded to 500 pods. Connection endpoint changes
+start a new adaptive identity and consequently a fresh chart. Built-in dummy
+responders bypass adaptive dispatch and show an explicit empty state.
+
+`GET /api/dashboard?botId=<id>&minutes=15` uses the existing admin-only JWT
+guard and `Cache-Control: no-store`. A signed Direct Line or bot token does not
+grant access. History reads are bounded and IDs are resolved through the bot
+repository, not interpolated into arbitrary Redis keys. Polling stops while
+paused; changing the connection or history window resumes it. Collection
+continues without an open browser. Failed collection leaves a visible history
+gap and cannot change admission or the learned policy.
+
+## Verification
+
+Tests cover admin/Direct Line/bot token separation, invalid queries, atomic
+one-time decision recording, immediate failure accounting, TTL and retention
+bounds, concurrent collectors, unchanged model state, weighted latency,
+incomplete rollout windows, stale controller timestamps, missing/stale pods and
+shared-vs-local aggregation. Integration tests use isolated real Redis.
+
+The UI was checked with a replay of the isolated rollercoaster trace, including
+dark/light themes, wide and mobile layouts, connection/empty-state switching,
+time windows, pause/resume and keyboard chart inspection. That replay is a
+development artifact outside the repository; production never uses sample data.
+
+Final combined validation: 43 backend suites, 400 passing tests and one existing
+skip against real Redis and Kafka; eight emulator/schedule tests; backend and
+frontend builds, TypeScript and targeted lint. Browser outage testing verified
+that failed telemetry reads retain the last samples with an explicit alert and
+recover after the API returns. The test Redis and owned runtime processes were
+removed after verification; no production deployment was made.
