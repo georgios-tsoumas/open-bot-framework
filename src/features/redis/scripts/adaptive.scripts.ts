@@ -48,7 +48,7 @@ local function finish(marker,key,outcome,latency)
             local r=model.recovery
             r.verifiedRate=math.min(r.verifiedRate,target); r.anchorRate=math.min(r.anchorRate,target)
             r.verifiedReplyMs=0
-            r.invalidatedWindow=p.changedWindow; r.candidateWindows=0; r.healthyWindows=0; r.lastEvidenceOk=0; r.mode='hold'
+            r.invalidatedWindow=p.changedWindow; r.candidateWindows=0; r.healthyWindows=0; r.freshEvidenceReplies=0; r.lastEvidenceOk=0; r.mode='hold'
           end
           redis.call('SET',marker.base..':model',cjson.encode(model),'PX',marker.ttl)
         end
@@ -120,8 +120,10 @@ export const reserveAdaptive = `${clock}${finish}
           redis.call('HSET',KEYS[2],'stamp',now,'tokens',tokens-1,'denied',0); redis.call('PEXPIRE',KEYS[2],ARGV[5])
           local epoch=math.floor(now/tonumber(ARGV[3])); local cohort=ARGV[2]..':cohort:'..epoch
           if ARGV[13]=='true' then
+            redis.call('HSETNX',KEYS[2],'ageHistoryStartedAt',now)
             local sk=ARGV[2]..':signal:'..epoch
             redis.call('HINCRBY',sk,'sent',1); redis.call('HINCRBY',sk,'demand',denied)
+            redis.call('HINCRBY',sk,'a'..math.floor((now-epoch*tonumber(ARGV[3]))/250),1)
             redis.call('PEXPIRE',sk,tonumber(ARGV[3])*32)
           end
           local cr=redis.call('GET',cohort)
@@ -216,13 +218,45 @@ export const readPressure = `${clock}
           local raw=redis.call('GET',KEYS[1]); if not raw then return {} end
           local model=cjson.decode(raw); local windowMs=tonumber(ARGV[1]); local epoch=math.floor(now/windowMs)
           if model.guard and model.guard.lastWindow>=epoch then return {} end
-          local o={window=epoch,now=now,windowMs=windowMs,sent=0,ok=0,demand=0,bins={}}
-          for offset=1,3 do
+          local o={window=epoch,now=now,windowMs=windowMs,sent=0,ok=0,latestOk=0,demand=0,bins={}}
+          local replyTimeout=tonumber(ARGV[2])
+          local lastCut=model.guard and model.guard.lastCutAt or 0
+          local ageHorizon=math.min(replyTimeout,now-lastCut)
+          -- Disable age evidence when retained history cannot cover every pending
+          -- request, or the configured bound is exceeded. Never compare a partial
+          -- arrival population with the full pending population.
+          local historyStarted=tonumber(redis.call('HGET',ARGV[3]..':budget','ageHistoryStartedAt'))
+          local oldest=redis.call('ZRANGE',KEYS[2],0,0,'WITHSCORES')
+          local covered=historyStarted and (#oldest==0 or tonumber(oldest[2])-replyTimeout>=historyStarted)
+          local ageEvidence=covered and replyTimeout<=windowMs*30 and redis.call('ZCARD',KEYS[2])<=4096
+          if ageEvidence then o.sentAges={}; o.pendingAges={} end
+          local history=ageEvidence and math.max(3,math.ceil(replyTimeout/windowMs)+1) or 3
+          for offset=0,history do
             local pairs=redis.call('HGETALL',ARGV[3]..':signal:'..(epoch-offset))
             for i=1,#pairs,2 do
               local k=pairs[i]; local v=tonumber(pairs[i+1])
-              if k=='sent' or k=='ok' or k=='demand' then o[k]=o[k]+v
-              elseif string.sub(k,1,1)=='b' then local bin=string.sub(k,2); o.bins[bin]=(o.bins[bin] or 0)+v end
+              if offset>=1 and offset<=3 then
+                if k=='sent' or k=='ok' or k=='demand' then o[k]=o[k]+v
+                elseif string.sub(k,1,1)=='b' then local bin=string.sub(k,2); o.bins[bin]=(o.bins[bin] or 0)+v end
+              end
+              if offset==1 and k=='ok' then o.latestOk=v end
+              if ageEvidence and string.sub(k,1,1)=='a' then
+                local age=now-((epoch-offset)*windowMs+tonumber(string.sub(k,2))*250)
+                if age<=ageHorizon then
+                  local bin=tostring(math.max(0,math.floor(age/250)))
+                  o.sentAges[bin]=(o.sentAges[bin] or 0)+v
+                end
+              end
+            end
+          end
+          if ageEvidence then
+            local pending=redis.call('ZRANGE',KEYS[2],0,4095,'WITHSCORES')
+            for i=2,#pending,2 do
+              local age=now+replyTimeout-tonumber(pending[i])
+              if age>=0 and age<=ageHorizon then
+                local bin=tostring(math.floor(age/250))
+                o.pendingAges[bin]=(o.pendingAges[bin] or 0)+1
+              end
             end
           end
           local elapsed=now-epoch*windowMs
@@ -232,7 +266,6 @@ export const readPressure = `${clock}
             o.currentRps=tonumber(redis.call('HGET',ARGV[3]..':signal:'..(epoch-1),'sent') or 0)*1000/windowMs
           end
           o.waiting=redis.call('ZCARD',KEYS[3]); o.pending=redis.call('ZCARD',KEYS[2])
-          local lastCut=model.guard and model.guard.lastCutAt or 0
           o.agedPending=redis.call('ZCOUNT',KEYS[2],'('..(lastCut+tonumber(ARGV[2])),now+tonumber(ARGV[2])-tonumber(ARGV[4]))
           local generation=model.errorProbe and model.errorProbe.generation or 0
           local values=redis.call('HMGET',ARGV[3]..':generation:'..generation,'sent','ok','failed','skipped','started')

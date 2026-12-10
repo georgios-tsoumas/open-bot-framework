@@ -151,7 +151,7 @@ flowchart LR
 │       ├── directline/         # Direct Line REST, bot callbacks, tokens, WebSocket gateway, activity store
 │       ├── dispatch/           # Kafka producer/consumer, scheduler, retries, rate limits, adaptive delivery
 │       ├── health/             # Health, load, metrics, drain state
-│       ├── redis/              # Redis command and subscriber clients
+│       ├── redis/              # Typed atomic commands, Lua scripts and Redis clients
 │       ├── atomicity/          # Redis-backed activity counters
 │       ├── storage/            # S3-compatible attachment uploads
 │       └── dummy-response/     # Testing-only in-process bot
@@ -520,7 +520,7 @@ Rate-limit counters live in Redis, so limits hold across replicas.
 | `DISPATCH_MAX_CONCURRENCY` | `max(DISPATCH_CONCURRENCY, 64)` | Upper bound for elastic slots. |
 | `DISPATCH_WORKER_RSS_LIMIT_MB` | `256` | Worker memory pressure threshold for elastic scaling. |
 
-Set only `BOT_ADAPTIVE_ENABLED=true` to activate adaptive delivery with these code defaults; additional adaptive environment variables are optional overrides. Exploration steps are at most 10%, recovery toward recently proven capacity at most 25%, and both require healthy evidence. The 15-second warning grace accommodates the tested 10–12 second replies without shortening their 30-second deadline. Elastic worker slots remain a separate opt-in.
+Set only `BOT_ADAPTIVE_ENABLED=true` to activate adaptive delivery with these code defaults; additional adaptive environment variables are optional overrides. Exploration and recovery steps are at most 25%, limited further by a budget for extra outstanding replies; both require fresh healthy evidence. Small probes retain statistical evidence, and quiet traffic retains recent demonstrated capacity. A learned reply-age distribution distinguishes expected slow LLM replies from an excess of pending replies, alongside the 15-second warning grace. Neither shortens the 30-second reply deadline. Elastic worker slots remain a separate opt-in.
 
 The remaining `BOT_ADAPTIVE_*` tuning variables are listed in [`.env.example`](.env.example) and explained in [docs/adaptive-bot-delivery.md](docs/adaptive-bot-delivery.md). See [measured recovery gains and tradeoffs](docs/careful-adaptive-delivery.md#recovery-verification-on-2026-12-10), including the slower all-LLM initial ramp and remaining first-burst losses.
 
@@ -643,6 +643,7 @@ Use disposable Redis and Kafka instances; the harness creates and deletes its ow
 | [obf-dispatch-backpressure.md](docs/obf-dispatch-backpressure.md) | Shared per-endpoint rate limits, `429`/`503` cooldowns and faster acknowledgements. |
 | [adaptive-bot-delivery.md](docs/adaptive-bot-delivery.md) | Experimental learned per-connection rate control, FIFO admission and elastic workers. |
 | [careful-adaptive-delivery.md](docs/careful-adaptive-delivery.md) | Default reply-pressure protection, recovery, legitimate LLM delays and measured tradeoffs. |
+| [redis-command-pattern.md](docs/redis-command-pattern.md) | Typed atomic Redis operations and before/after refactor verification. |
 | [multi-instance.md](docs/multi-instance.md) | Cross-replica delivery, activity IDs, watermarks, replay rules and gateway socket limits. |
 | [dummy-responses.md](docs/dummy-responses.md) | The testing-only void endpoint and dummy bot replies. |
 | [security-maintenance.md](docs/security-maintenance.md) | Dependency auditing, Dependabot, runtime upgrade notes and temporary overrides. |

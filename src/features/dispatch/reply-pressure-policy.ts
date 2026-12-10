@@ -1,5 +1,6 @@
 import { AdaptiveModel, ReplyGuardState } from './adaptive-policy';
 import { initialErrorProbe } from './error-boundary-policy';
+import { replyAgePressure } from './reply-age-evidence';
 import {
     freshCapacity,
     initialRecovery,
@@ -8,6 +9,9 @@ import {
     replyMedian
 } from './reply-recovery-policy';
 export interface ReplyPressureObservation {
+    latestOk?: number;
+    sentAges?: Record<string, number>;
+    pendingAges?: Record<string, number>;
     window: number;
     now: number;
     windowMs: number;
@@ -86,7 +90,11 @@ export function guardReplyPressure(
     const oldPending = o.agedPending >= 4 && o.agedPending >= o.pending * 0.25;
     // Slow requests are not failures. Age only holds/reduces admission, after a
     // separate grace period; the original reply deadline remains authoritative.
-    const pressure = (broadDelay && (growingTraffic || (verified > 0 && g.sentRps >= verified * 0.75))) || oldPending;
+    const excessPending = next.recovery ? replyAgePressure(next.recovery, o.sentAges, o.pendingAges) : false;
+    const pressure =
+        (broadDelay && (growingTraffic || (verified > 0 && g.sentRps >= verified * 0.75))) ||
+        oldPending ||
+        excessPending;
     // A bot can slow closed-loop clients before the admission queue fills.
     // Compare with actual recent traffic, not an unused configured allowance.
     const feeding = o.waiting > 0 || (o.sent >= 8 && o.currentRps >= g.sentRps * 0.6);
@@ -111,12 +119,17 @@ export function guardReplyPressure(
         o.demand === 0 &&
         g.sentRps < model.rate * 0.6 &&
         o.currentRps < model.rate * 0.6;
+    if (next.recovery) next.recovery.pacingMode = unused ? 'quiet' : 'active';
     g.unusedWindows = unused ? g.unusedWindows + 1 : 0;
     let target = model.rate,
         reason = '';
     if (g.warningWindows >= 2) {
         target = Math.max(0.1, Math.min(model.rate * 0.85, g.sentRps * 0.9));
-        reason = oldPending ? 'reply-age-pressure-retreat' : 'broad-reply-delay-retreat';
+        reason = excessPending
+            ? 'excess-pending-replies-retreat'
+            : oldPending
+              ? 'reply-age-pressure-retreat'
+              : 'broad-reply-delay-retreat';
     } else if (g.unusedWindows >= 3) {
         // Revalidate an UNUSED allowance, not a learned permanent capacity cap.
         target = Math.min(model.rate, Math.max(0.1, g.sentRps * 1.35, freshCapacity(next.recovery, o.now)));
@@ -132,11 +145,13 @@ export function guardReplyPressure(
             // explicit failures do. Otherwise old pressure contaminates its evidence.
             p.cooldownUntil = o.now + o.windowMs;
         }
-        p.generation++;
-        p.changedWindow = o.window;
-        p.healthyWindows = 0;
-        p.messages = 0;
-        p.lastHealthyWindow = undefined;
+        if (g.warningWindows >= 2) {
+            p.generation++;
+            p.changedWindow = o.window;
+            p.healthyWindows = 0;
+            p.messages = 0;
+            p.lastHealthyWindow = undefined;
+        }
         p.settling = options && g.warningWindows < 2 ? 0 : Math.max(p.settling, 2);
         next.errorProbe = p;
         next.rate = target;
@@ -145,9 +160,11 @@ export function guardReplyPressure(
         g.holdUntil = o.now + (options && g.warningWindows < 2 ? o.windowMs : Math.max(6000, o.windowMs * 3));
         if (next.recovery) {
             const r = next.recovery;
-            r.anchorRate = Math.min(r.anchorRate, target);
+            // Quiet demand changes pacing, not the evidence of previous capacity.
+            if (g.warningWindows >= 2) r.anchorRate = Math.min(r.anchorRate, target);
             r.generation = p.generation;
             r.healthyWindows = 0;
+            r.freshEvidenceReplies = 0;
             r.lastEvidenceOk = 0;
             r.lastWindow = o.window;
             if (g.warningWindows >= 2) {
