@@ -27,8 +27,7 @@ export const App: React.FC = () => {
                 </RequireAuth>
               }
             >
-              <Route index element={<Navigate to="/dashboard" replace />} />
-              <Route path="/dashboard" element={<OperationsPage />} />
+              <Route index element={<OperationsPage />} />
               <Route path="/bots" element={<BotsListPage />} />
               <Route path="/bots/:botId" element={<BotDetailsPage />} />
               <Route path="/bots/:botId/credentials" element={<CredentialsPage />} />

@@ -60,7 +60,7 @@ Bots and chat front ends built for Microsoft Bot Framework expect two HTTP surfa
 - **Shared backpressure**: optional per-endpoint rate and burst budget shared across all worker replicas, plus a shared cooldown after bot `429`/`503`.
 - **Experimental adaptive delivery** (opt-in): learns a per-bot sending rate from actual reply delay and failure rate. Enabling it includes reply-pressure protection and bounded recovery toward recently proven capacity, with optional elastic worker slots.
 - **Horizontally scalable gateways**: replies are stored in Redis streams and fanned out by pub/sub, so any replica can receive a bot callback and any gateway can hold the client's socket. Reconnecting clients replay what they missed.
-- **Operations dashboard**: per-connection throughput, actual reply latency, backpressure, decision reasons and fleet capacity, with bounded shared Redis history. See [the dashboard guide](docs/operations-dashboard.md).
+- **Operations dashboard at `/`**: per-connection throughput, actual reply latency, backpressure, decision reasons and fleet capacity, with bounded shared Redis history. See [the dashboard guide](docs/operations-dashboard.md).
 - **Admin UI** (React + Vite) served by the API, plus an admin REST API protected by a bcrypt-hashed admin password and JWT.
 - **Attachments** stored in any S3-compatible object store.
 - **Database agnostic schema**: TypeORM migrations for PostgreSQL and MySQL, run automatically at API startup.
@@ -265,7 +265,8 @@ npm run build:all     # builds client/dist and the server into dist/
 npm run start:local   # supervisor with local URL defaults: API + worker + gateway
 ```
 
-- Admin UI and REST API: <http://127.0.0.1:1986>
+- Operations dashboard: <http://127.0.0.1:1986/> (sign in with the admin credentials).
+- Admin REST API: `/api/*` on the same origin.
 - Direct Line WebSocket streams: `ws://127.0.0.1:1992`
 - Readiness: <http://127.0.0.1:1986/health/ready>
 

@@ -8,7 +8,7 @@ export const LoginPage: React.FC = () => {
   const { isAuthenticated, login } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
-  const from = (location.state as { from?: Location } | null)?.from?.pathname ?? '/dashboard';
+  const from = (location.state as { from?: Location } | null)?.from?.pathname ?? '/';
 
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');

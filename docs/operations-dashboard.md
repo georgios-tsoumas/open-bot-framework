@@ -1,6 +1,6 @@
 # Operations dashboard
 
-The admin UI opens at `/dashboard`. It includes per-connection adaptive delivery
+The admin UI opens at `/`. It includes per-connection adaptive delivery
 charts, a controller decision timeline and fleet capacity. Bot connections,
 credentials and WebChat remain available through the navigation.
 
