@@ -14,7 +14,7 @@ const Sidebar: React.FC = () => {
     const active = 'bg-primary-500/10 text-primary-500 ring-1 ring-primary-500/20';
 
     const items = [
-        { to: '/dashboard', label: 'Operations', icon: Activity, end: true },
+        { to: '/', label: 'Operations', icon: Activity, end: true },
         { to: '/bots', label: 'Bot connections', icon: Bot, end: false }
     ];
 
@@ -105,8 +105,7 @@ function useBreadcrumbs() {
         const seg = parts[i];
         path += '/' + seg;
         let label = seg;
-        if (seg === 'dashboard') label = 'Operations';
-        else if (seg === 'bots') label = 'Bots';
+        if (seg === 'bots') label = 'Bots';
         else if (parts[i - 1] === 'bots' && i === 1)
             label = seg.slice(0, 8); // bot id short
         else if (seg === 'credentials') label = 'Credentials';
@@ -125,7 +124,7 @@ const TopBar: React.FC = () => {
         <header className="h-16 shrink-0 border-b border-border bg-surface-raised/80 backdrop-blur sticky top-0 z-10">
             <div className="h-full flex items-center justify-between px-6">
                 <nav className="flex items-center gap-2 text-sm">
-                    {crumbs.length === 0 && <span className="text-content-muted">Home</span>}
+                    {crumbs.length === 0 && <span className="font-medium text-content">Operations</span>}
                     {crumbs.map((c, i) => (
                         <React.Fragment key={c.to}>
                             {i > 0 && <ChevronRight className="h-3.5 w-3.5 text-content-subtle" />}
