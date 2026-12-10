@@ -1,3 +1,4 @@
+import { RedisCommands } from '../redis/redis-commands';
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { Consumer, EachBatchPayload } from 'kafkajs';
 import { randomUUID } from 'crypto';
@@ -403,17 +404,8 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                 // Claim and count atomically before HTTP. An interrupted attempt consumes its budget;
                 // replay observes a conservative wait and cannot reset the counter or bypass expiry.
                 const claimed = Number(
-                    await redis.eval(
-                        `if redis.call('GET',KEYS[3]) ~= ARGV[1] then return -1 end
-                     local state=redis.call('GET',KEYS[1]);
-                     if state and state~='started' and state~='retrying' then return 0 end
-                     local count=tonumber(redis.call('HGET',KEYS[2],'attempts') or '0');
-                     if count >= tonumber(ARGV[4]) then return 0 end
-                     count=count+1;
-                     redis.call('HSET',KEYS[2],'attempts',count,'nextAttemptAt',ARGV[3],'outcome','uncertain');
-                     redis.call('EXPIRE',KEYS[2],ARGV[2]);
-                     redis.call('SET',KEYS[1],'started','EX',ARGV[2]); return count`,
-                        3,
+                    await RedisCommands.claimAttempt.execute(
+                        redis,
                         attemptKey,
                         retryKey,
                         ownerKey,
@@ -475,12 +467,8 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                 let unsaved = false;
                 for (;;) {
                     try {
-                        const stored = await redis.eval(
-                            `if redis.call('GET',KEYS[3]) ~= ARGV[5] then return 0 end
-                             redis.call('SET',KEYS[1],ARGV[1],'EX',ARGV[2]);
-                             redis.call('HSET',KEYS[2],'nextAttemptAt',ARGV[3],'outcome',ARGV[4]);
-                             redis.call('EXPIRE',KEYS[2],ARGV[2]); return 1`,
-                            3,
+                        const stored = await RedisCommands.recordAttemptOutcome.execute(
+                            redis,
                             attemptKey,
                             retryKey,
                             ownerKey,
@@ -537,12 +525,7 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
             );
             return true;
         } finally {
-            await redis.eval(
-                "if redis.call('GET',KEYS[1]) == ARGV[1] then return redis.call('DEL',KEYS[1]) end return 0",
-                1,
-                ownerKey,
-                owner
-            );
+            await RedisCommands.releaseOwner.execute(redis, ownerKey, owner);
         }
     }
 
@@ -564,14 +547,8 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
      */
     private async finish(record: DispatchRecord, state: DeliveryState, failure: DeliveryFailure = {}) {
         // A deadline/replayed duplicate must not overwrite an acknowledgement recorded concurrently.
-        const [final, prior] = (await this.dispatch.redis.eval(
-            `local attempt = redis.call('GET',KEYS[1]); local state = ARGV[1];
-             if attempt == 'acknowledged' or attempt == 'rejected' then state = attempt end
-             local prior = redis.call('GET',KEYS[2]);
-             redis.call('SET',KEYS[2],cjson.encode({state=state,updatedAt=tonumber(ARGV[2])}),'EX',ARGV[3]);
-             redis.call('ZREM',KEYS[3],ARGV[4]);
-             redis.call('PUBLISH',ARGV[6],ARGV[5]); return {state, prior or ''}`,
-            3,
+        const [final, prior] = (await RedisCommands.finalizeDelivery.execute(
+            this.dispatch.redis,
             this.dispatch.attemptKey(record.jobId),
             this.dispatch.statusKey(record.data.activity.id!),
             this.dispatch.admissionKey(),

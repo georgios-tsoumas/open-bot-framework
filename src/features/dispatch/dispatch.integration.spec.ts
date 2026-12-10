@@ -1,4 +1,5 @@
 import { AdaptiveDelivery, AdaptiveDispatch } from './adaptive-delivery';
+import { RedisCommands } from '../redis/redis-commands';
 import { AdaptiveModel } from './adaptive-policy';
 import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -357,11 +358,10 @@ integration('v2 Kafka dispatch with real Redis receipts', () => {
 
     it('retains a known Retry-After when saving the HTTP outcome temporarily fails', async () => {
         await startWorker();
-        const evaluate = redis.eval.bind(redis) as (...args: Parameters<Redis['eval']>) => Promise<unknown>;
+        const evaluate = RedisCommands.recordAttemptOutcome.execute.bind(RedisCommands.recordAttemptOutcome);
         let failures = 0;
-        const spy = jest.spyOn(redis, 'eval').mockImplementation((...args) => {
-            if (String(args[0]).includes("'nextAttemptAt',ARGV[3],'outcome',ARGV[4]") && failures++ < 2)
-                return Promise.reject(new Error('injected receipt outage'));
+        const spy = jest.spyOn(RedisCommands.recordAttemptOutcome, 'execute').mockImplementation((...args) => {
+            if (args[0] === redis && failures++ < 2) return Promise.reject(new Error('injected receipt outage'));
             return evaluate(...args);
         });
         try {
