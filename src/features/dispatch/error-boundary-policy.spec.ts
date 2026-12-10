@@ -137,3 +137,27 @@ it('does not turn a single failed observation into a confident 100 percent loss 
     expect(next.failures).toBe(1);
     expect(next.cells['5:4'].qualifiedMessages).toBe(0);
 });
+
+it('does not create another retreat generation for a round-off-only learned reduction', () => {
+    const rate = 14.32453222283;
+    const m: AdaptiveModel = {
+        ...initialModel(rate),
+        errorProbe: { ...initialErrorProbe(), generation: 1, changedWindow: 2, lossWindow: 1 }
+    };
+    m.cells.known = {
+        observations: 10,
+        messages: 100,
+        qualifiedMessages: 100,
+        recommendedRate: 14.324532222829,
+        achievedRate: 20,
+        failureFraction: 0.025,
+        replyMs: 500
+    };
+    const next = learnErrorBoundary(
+        m,
+        sample(m, 1, 500, { sent: 40, ok: 39, failed: 1, latencySum: 19500, allowanceSum: 800, observedWindow: 3 })
+    );
+    expect(next.rate).toBe(rate);
+    expect(next.errorProbe?.generation).toBe(1);
+    expect(next.failures).toBe(1);
+});

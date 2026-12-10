@@ -49,8 +49,139 @@ integration('adaptive actual-reply correlation and distributed learning', () => 
     const errors = () => {
         const c = config();
         c.set('BOT_ADAPTIVE_STRATEGY', 'errors');
+        // Existing loss/cohort tests isolate that policy; guard integration is tested separately.
+        c.set('BOT_ADAPTIVE_GUARD_ENABLED', 'false');
         return c;
     };
+    const guarded = () => {
+        const c = errors();
+        c.set('BOT_ADAPTIVE_GUARD_ENABLED', 'true');
+        c.set('BOT_ADAPTIVE_REPLY_TIMEOUT_MS', '30000');
+        return c;
+    };
+    it('records actual replies once with bounded signal keys, excluding typing and replay', async () => {
+        a = new AdaptiveDelivery(redis, guarded(), prefix);
+        b = new AdaptiveDelivery(peer, guarded(), prefix);
+        const item = data();
+        expect(await a.acquire(item)).toBe(0);
+        const base = a.key(item);
+        const sum = async (field: string) => {
+            const keys = await redis.keys(`${base}:signal:*`);
+            let total = 0;
+            for (const key of keys) {
+                total += Number((await redis.hget(key, field)) || 0);
+                expect(await redis.pttl(key)).toBeGreaterThan(0);
+                expect(await redis.pttl(key)).toBeLessThanOrEqual(3200);
+            }
+            return total;
+        };
+        expect(await sum('sent')).toBe(1);
+        expect(await sum('ok')).toBe(0);
+        await a.acquire({ ...data(), activity: { type: 'typing' } });
+        expect(await sum('sent')).toBe(1);
+        const cursor = await reply(item);
+        await b.observe(item.conversationId, cursor, item.activity.id);
+        expect(await sum('ok')).toBe(1);
+        await Promise.all([a.tick(), b.tick()]);
+        expect((JSON.parse((await redis.get(`${base}:model`))!) as AdaptiveModel).rate).toBe(100);
+    });
+    it('allows a legitimate twelve-second reply and does not age it before the grace period', async () => {
+        a = new AdaptiveDelivery(redis, guarded(), prefix);
+        b = new AdaptiveDelivery(peer, guarded(), prefix);
+        const item = data();
+        await a.acquire(item);
+        const base = a.key(item);
+        const key = (await redis.zrange(`${base}:pending`, 0, 0))[0];
+        const marker = JSON.parse((await redis.get(key))!);
+        marker.started -= 12000;
+        marker.deadline -= 12000;
+        await redis.set(key, JSON.stringify(marker), 'PX', 60000);
+        await redis.zadd(`${base}:pending`, marker.deadline, key);
+        await a.tick();
+        let model = JSON.parse((await redis.get(`${base}:model`))!) as AdaptiveModel;
+        expect(model.guard?.agedPending).toBe(0);
+        expect(model.failures).toBe(0);
+        await reply(item);
+        await sleep(110);
+        await a.tick();
+        model = JSON.parse((await redis.get(`${base}:model`))!) as AdaptiveModel;
+        expect(model.successes).toBe(1);
+        expect(model.failures).toBe(0);
+    });
+    it('commits one shared age-pressure reduction and excludes pre-cut pending work from repeated cuts', async () => {
+        a = new AdaptiveDelivery(redis, guarded(), prefix);
+        b = new AdaptiveDelivery(peer, guarded(), prefix);
+        const first = data();
+        const base = a.key(first);
+        for (let i = 0; i < 5; i++) {
+            expect(await a.acquire(i ? data() : first)).toBe(0);
+            await sleep(12);
+        }
+        await a.tick();
+        const key = `${base}:model`;
+        const model = JSON.parse((await redis.get(key))!) as AdaptiveModel;
+        model.guard!.lastWindow = -1;
+        model.guard!.warningWindows = 1;
+        // Place four pending deadlines in the 15-30 second age band, none expired.
+        const time = await redis.time();
+        const now = Number(time[0]) * 1000 + Math.floor(Number(time[1]) / 1000);
+        const epoch = Math.floor(now / 100);
+        model.guard!.lastWindow = epoch - 1;
+        await redis.set(key, JSON.stringify(model));
+        for (const pending of await redis.zrange(`${base}:pending`, 0, 3))
+            await redis.zadd(`${base}:pending`, now + 14000, pending);
+        for (let offset = 0; offset <= 3; offset++)
+            await redis.hset(`${base}:signal:${epoch - offset}`, 'sent', '10', 'demand', '1');
+        await Promise.all([a.tick(), b.tick()]);
+        let next = JSON.parse((await redis.get(key))!) as AdaptiveModel;
+        expect(next.rate).toBe(85);
+        expect(next.guard?.retreats).toBe(1);
+        expect(await a.acquire(data())).toBeGreaterThan(0);
+        expect(next.failures).toBe(0);
+        await sleep(110);
+        await Promise.all([a.tick(), b.tick()]);
+        next = JSON.parse((await redis.get(key))!) as AdaptiveModel;
+        expect(next.guard?.agedPending).toBe(0);
+        expect(next.rate).toBe(85);
+        expect(next.failures).toBe(0);
+    });
+    it('starts a guard hold on explicit failure so old pending pressure cannot compound the cut', async () => {
+        a = new AdaptiveDelivery(redis, guarded(), prefix);
+        const item = data();
+        await a.acquire(item);
+        await a.tick();
+        await a.fail(item);
+        const model = JSON.parse((await redis.get(`${a.key(item)}:model`))!) as AdaptiveModel;
+        expect(model.rate).toBe(70);
+        expect(model.guard!.holdUntil - model.guard!.lastCutAt).toBeGreaterThanOrEqual(6000);
+        expect(model.guard?.growthAllowed).toBe(false);
+        expect(model.guard?.warningWindows).toBe(0);
+    });
+    it('can disable a persisted guard without leaving error-only probes frozen', async () => {
+        const c = guarded();
+        c.set('BOT_ADAPTIVE_MIN_REPLIES', 1);
+        a = new AdaptiveDelivery(redis, c, prefix);
+        const item = data();
+        await a.acquire(item);
+        await a.tick();
+        const base = a.key(item);
+        const cohort = (await redis.zrange(`${base}:cohorts`, 0, 0))[0];
+        const raw = JSON.parse((await redis.get(cohort))!);
+        raw.demand = 1;
+        raw.sent = 10;
+        raw.done = 10;
+        raw.ok = 10;
+        raw.latencySum = 5000;
+        raw.allowanceSum = 1000;
+        await redis.set(cohort, JSON.stringify(raw));
+        c.set('BOT_ADAPTIVE_GUARD_ENABLED', 'false');
+        b = new AdaptiveDelivery(peer, c, prefix);
+        await sleep(110);
+        await b.tick();
+        const model = JSON.parse((await redis.get(`${base}:model`))!) as AdaptiveModel;
+        expect(model.guard).toBeUndefined();
+        expect(model.rate).toBe(125);
+    });
     it('cuts the shared rate immediately on one failure without waiting for an unfinished cohort', async () => {
         a = new AdaptiveDelivery(redis, errors(), prefix);
         b = new AdaptiveDelivery(peer, errors(), prefix);
@@ -243,11 +374,14 @@ integration('adaptive actual-reply correlation and distributed learning', () => 
     });
     it('defaults to error-boundary probing and validates the new controls', () => {
         expect(new AdaptiveDelivery(redis, new ConfigService(), prefix).strategy).toBe('errors');
+        expect(new AdaptiveDelivery(redis, new ConfigService(), prefix).guardEnabled).toBe(false);
         for (const [key, value] of [
             ['BOT_ADAPTIVE_STRATEGY', 'other'],
             ['BOT_ADAPTIVE_GROWTH_PERCENT', 0],
             ['BOT_ADAPTIVE_BACKOFF_PERCENT', 100],
-            ['BOT_ADAPTIVE_HEALTHY_WINDOWS', 0]
+            ['BOT_ADAPTIVE_HEALTHY_WINDOWS', 0],
+            ['BOT_ADAPTIVE_GUARD_ENABLED', 'maybe'],
+            ['BOT_ADAPTIVE_SLOW_REPLY_GRACE_MS', 0]
         ]) {
             expect(() => new AdaptiveDelivery(redis, new ConfigService({ [key]: value }), prefix)).toThrow();
         }

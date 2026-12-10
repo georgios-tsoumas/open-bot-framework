@@ -41,7 +41,24 @@ export interface ErrorProbeState {
     lossWindow?: number;
     reconciledLossWindow?: number;
 }
+export interface ReplyGuardState {
+    lastWindow: number;
+    referenceMs: number;
+    referenceRps: number;
+    warningWindows: number;
+    unusedWindows: number;
+    holdUntil: number;
+    lastCutAt: number;
+    growthAllowed: boolean;
+    sentRps: number;
+    medianMs: number;
+    agedPending: number;
+    pending: number;
+    retreats: number;
+    revalidations: number;
+}
 export interface AdaptiveModel {
+    guard?: ReplyGuardState;
     errorProbe?: ErrorProbeState;
     operatingRate?: number;
     surfacePrediction?: number;

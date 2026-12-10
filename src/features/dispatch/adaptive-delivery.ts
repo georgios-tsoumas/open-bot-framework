@@ -4,6 +4,7 @@ import Redis from 'ioredis';
 import { activityStreamKey } from '../directline/conversation-stream.types';
 import { ErrorBoundaryOptions, learnErrorBoundary } from './error-boundary-policy';
 import { AdaptiveModel, initialModel, learnReplySurface, ReplyObservation } from './adaptive-policy';
+import { guardReplyPressure, ReplyPressureObservation } from './reply-pressure-policy';
 
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const clock = `local t=redis.call('TIME'); local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000);`;
@@ -23,6 +24,13 @@ local function finish(marker,key,outcome,latency)
     else c.failed=c.failed+1 end
     redis.call('SET',marker.cohort,cjson.encode(c),'PX',marker.ttl)
   end
+  if marker.guard and outcome=='ok' then
+    local t=redis.call('TIME'); local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000)
+    local sk=marker.base..':signal:'..math.floor(now/marker.windowMs)
+    redis.call('HINCRBY',sk,'ok',1)
+    redis.call('HINCRBY',sk,'b'..math.max(1,math.min(128,math.ceil(latency/250))),1)
+    redis.call('PEXPIRE',sk,marker.windowMs*32)
+  end
   if outcome=='failed' and marker.lossBackoff then
     local rawModel=redis.call('GET',marker.base..':model')
     if rawModel then
@@ -36,6 +44,10 @@ local function finish(marker,key,outcome,latency)
           p.changedWindow=math.floor(now/marker.windowMs); p.settling=marker.settlingWindows; p.cooldownUntil=now+marker.windowMs
           p.boundaryRate=marker.allowance; p.lossWindow=marker.window; p.healthyWindows=0; p.messages=0; p.lastHealthyWindow=nil
           p.retreats=p.retreats+1; model.errorProbe=p; model.rate=target; model.operatingRate=math.min(model.operatingRate or target,target); model.reason='failed-reply-backoff'
+          if model.guard then
+            model.guard.lastCutAt=now; model.guard.holdUntil=now+math.max(6000,marker.windowMs*3)
+            model.guard.warningWindows=0; model.guard.unusedWindows=0; model.guard.growthAllowed=false
+          end
           redis.call('SET',marker.base..':model',cjson.encode(model),'PX',marker.ttl)
         end
       end
@@ -60,6 +72,8 @@ export class AdaptiveDelivery {
     readonly enabled: boolean;
     readonly strategy: 'errors' | 'latency';
     readonly errorOptions: ErrorBoundaryOptions;
+    readonly guardEnabled: boolean;
+    readonly slowReplyGraceMs: number;
     readonly initialRate: number;
     readonly windowMs: number;
     readonly replyTimeoutMs: number;
@@ -87,6 +101,10 @@ export class AdaptiveDelivery {
             minReplies: integer(config, 'BOT_ADAPTIVE_MIN_REPLIES', 8, 1, 100000),
             settlingWindows: integer(config, 'BOT_ADAPTIVE_SETTLING_WINDOWS', 2, 0, 100)
         };
+        const guard = String(config.get('BOT_ADAPTIVE_GUARD_ENABLED') ?? 'false');
+        if (guard !== 'true' && guard !== 'false') throw new Error('Invalid BOT_ADAPTIVE_GUARD_ENABLED');
+        this.guardEnabled = this.strategy === 'errors' && guard === 'true';
+        this.slowReplyGraceMs = integer(config, 'BOT_ADAPTIVE_SLOW_REPLY_GRACE_MS', 15000, 1000, 300000);
         this.initialRate = integer(config, 'BOT_ADAPTIVE_INITIAL_RATE', 8, 1, 100000);
         this.windowMs = integer(config, 'BOT_ADAPTIVE_WINDOW_MS', 2000, 100, 60000);
         this.replyTimeoutMs = integer(config, 'BOT_ADAPTIVE_REPLY_TIMEOUT_MS', 30000, 100, 300000);
@@ -173,6 +191,11 @@ export class AdaptiveDelivery {
           local denied=tonumber(redis.call('HGET',KEYS[2],'denied') or '0')
           redis.call('HSET',KEYS[2],'stamp',now,'tokens',tokens-1,'denied',0); redis.call('PEXPIRE',KEYS[2],ARGV[5])
           local epoch=math.floor(now/tonumber(ARGV[3])); local cohort=ARGV[2]..':cohort:'..epoch
+          if ARGV[13]=='true' then
+            local sk=ARGV[2]..':signal:'..epoch
+            redis.call('HINCRBY',sk,'sent',1); redis.call('HINCRBY',sk,'demand',denied)
+            redis.call('PEXPIRE',sk,tonumber(ARGV[3])*32)
+          end
           local cr=redis.call('GET',cohort)
           local c=cr and cjson.decode(cr) or {sent=0,done=0,ok=0,failed=0,skipped=0,latencySum=0,allowanceSum=0,demand=0,window=epoch,windowMs=tonumber(ARGV[3])}
           c.sent=c.sent+1; c.allowanceSum=c.allowanceSum+model.rate; c.demand=c.demand+denied
@@ -190,6 +213,7 @@ export class AdaptiveDelivery {
             end
           end
           local marker={base=ARGV[2],activity=ARGV[6],started=now,deadline=now+tonumber(ARGV[4]),baseline=baseline,cohort=cohort,correlation=KEYS[4],ttl=tonumber(ARGV[5]),ambiguous=ambiguous,retried=ARGV[8]=='true',window=epoch,allowance=model.rate,generation=model.errorProbe and model.errorProbe.generation or 0,windowMs=tonumber(ARGV[3]),settlingWindows=tonumber(ARGV[10])}
+          marker.guard=ARGV[13]=='true'
           if tonumber(ARGV[9])>0 then marker.lossBackoff=tonumber(ARGV[9]) end
           redis.call('SET',KEYS[3],cjson.encode(marker),'PX',ARGV[5])
           redis.call('HSET',KEYS[4],ARGV[6],KEYS[3]); redis.call('PEXPIRE',KEYS[4],ARGV[5])
@@ -215,7 +239,8 @@ export class AdaptiveDelivery {
                 this.strategy === 'errors' ? this.errorOptions.backoffPercent : 0,
                 this.errorOptions.settlingWindows,
                 deadline,
-                2000 // Poll sleep is capped at 250 ms; a disappeared worker cannot strand the head.
+                2000, // Poll sleep is capped at 250 ms; a disappeared worker cannot strand the head.
+                String(this.guardEnabled)
             )
         );
     }
@@ -278,6 +303,7 @@ export class AdaptiveDelivery {
             )) as string[];
             this.registryOffset += bases.length;
             for (const base of bases) {
+                if (this.guardEnabled) await this.guardPressure(base);
                 for (let iteration = 0; iteration < 4; iteration++) {
                     const result = (await this.redis.eval(
                         `${clock}${finish}
@@ -310,7 +336,11 @@ export class AdaptiveDelivery {
                     };
                     const next =
                         this.strategy === 'errors'
-                            ? learnErrorBoundary(model, observation, this.errorOptions)
+                            ? learnErrorBoundary(
+                                  this.guardEnabled ? model : { ...model, guard: undefined },
+                                  observation,
+                                  this.errorOptions
+                              )
                             : learnReplySurface(model, observation);
                     const won = await this.redis.eval(
                         `
@@ -333,10 +363,61 @@ export class AdaptiveDelivery {
             this.ticking = false;
         }
     }
+    private async guardPressure(base: string) {
+        const result = (await this.redis.eval(
+            `${clock}
+          local raw=redis.call('GET',KEYS[1]); if not raw then return {} end
+          local model=cjson.decode(raw); local windowMs=tonumber(ARGV[1]); local epoch=math.floor(now/windowMs)
+          if model.guard and model.guard.lastWindow>=epoch then return {} end
+          local o={window=epoch,now=now,windowMs=windowMs,sent=0,ok=0,demand=0,bins={}}
+          for offset=1,3 do
+            local pairs=redis.call('HGETALL',ARGV[3]..':signal:'..(epoch-offset))
+            for i=1,#pairs,2 do
+              local k=pairs[i]; local v=tonumber(pairs[i+1])
+              if k=='sent' or k=='ok' or k=='demand' then o[k]=o[k]+v
+              elseif string.sub(k,1,1)=='b' then local bin=string.sub(k,2); o.bins[bin]=(o.bins[bin] or 0)+v end
+            end
+          end
+          local elapsed=now-epoch*windowMs
+          if elapsed>=windowMs/4 then
+            o.currentRps=tonumber(redis.call('HGET',ARGV[3]..':signal:'..epoch,'sent') or 0)*1000/elapsed
+          else
+            o.currentRps=tonumber(redis.call('HGET',ARGV[3]..':signal:'..(epoch-1),'sent') or 0)*1000/windowMs
+          end
+          o.waiting=redis.call('ZCARD',KEYS[3]); o.pending=redis.call('ZCARD',KEYS[2])
+          local lastCut=model.guard and model.guard.lastCutAt or 0
+          o.agedPending=redis.call('ZCOUNT',KEYS[2],'('..(lastCut+tonumber(ARGV[2])),now+tonumber(ARGV[2])-tonumber(ARGV[4]))
+          return {raw,cjson.encode(o)}`,
+            3,
+            `${base}:model`,
+            `${base}:pending`,
+            `${base}:admission`,
+            this.windowMs,
+            this.replyTimeoutMs,
+            base,
+            this.slowReplyGraceMs
+        )) as string[];
+        if (result.length !== 2) return;
+        const model = JSON.parse(result[0]) as AdaptiveModel;
+        const observation = JSON.parse(result[1]) as ReplyPressureObservation;
+        const next = guardReplyPressure(model, observation);
+        const won = await this.redis.eval(
+            `if redis.call('GET',KEYS[1])~=ARGV[1] then return 0 end
+             redis.call('SET',KEYS[1],ARGV[2],'PX',ARGV[3]); return 1`,
+            1,
+            `${base}:model`,
+            result[0],
+            JSON.stringify(next),
+            this.retentionMs
+        );
+        if (won) this.summaries.set(base.slice(-16), next);
+    }
     snapshot() {
         return [...this.summaries].slice(-16).map(([connection, m]) => ({
             connection,
             strategy: this.strategy,
+            guardEnabled: this.guardEnabled,
+            replyPressure: m.guard,
             cooldownUntil: m.errorProbe?.cooldownUntil,
             retreats: m.errorProbe?.retreats || 0,
             rate: m.rate,

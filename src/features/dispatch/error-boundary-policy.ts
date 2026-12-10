@@ -27,7 +27,8 @@ export const initialErrorProbe = (): ErrorProbeState => ({
     retreats: 0
 });
 
-/** Error-boundary experiment: latency is recorded, never used to veto a healthy probe.
+/** Error-boundary policy: classified failures train the reply surface.
+ * When enabled, the shared reply-pressure guard also gates healthy probes.
  * Explicit failures also lower the shared rate immediately in the Redis finish script.
  * Complete cohorts remain authoritative for counts and evidence used to increase it.
  */
@@ -66,6 +67,9 @@ export function learnErrorBoundary(
     );
     next.surfacePrediction = prediction;
     let target = model.rate;
+    // Redis Lua cjson rounds floating-point state. A numerical round trip is
+    // not new capacity evidence and must not restart a probe generation.
+    const rateEpsilon = Math.max(1e-9, model.rate * 1e-9);
     next.reason = 'awaiting-probe-observations';
     if (observation.failed) {
         reset();
@@ -94,7 +98,10 @@ export function learnErrorBoundary(
         reset();
         next.reason = observation.skipped ? 'incomplete-correlation-hold' : 'no-classified-outcomes';
     } else if (current) {
-        if (probe.settling > 0) {
+        if (model.guard && !model.guard.growthAllowed) {
+            reset();
+            next.reason = 'reply-pressure-hold';
+        } else if (probe.settling > 0) {
             probe.settling--;
             reset();
             next.reason = 'settling-after-error';
@@ -108,7 +115,10 @@ export function learnErrorBoundary(
             probe.healthyWindows++;
             probe.messages += observation.ok;
             next.reason = 'confirming-error-free-rate';
-            if (probe.healthyWindows >= options.healthyWindows && probe.messages >= options.minReplies) {
+            if (
+                probe.healthyWindows >= (model.guard ? Math.max(2, options.healthyWindows) : options.healthyWindows) &&
+                probe.messages >= options.minReplies
+            ) {
                 probe.healthyRate = model.rate;
                 probe.healthyReplyMs = latency;
                 // A former limit is evidence, not a permanent cap: capacity can recover or grow.
@@ -116,12 +126,13 @@ export function learnErrorBoundary(
                 const nearBoundary =
                     !!probe.boundaryRate &&
                     model.rate >= probe.boundaryRate * (1 - options.backoffPercent / 100) * 0.95;
-                const step = nearBoundary ? options.boundaryGrowthPercent : options.growthPercent;
+                const configuredStep = nearBoundary ? options.boundaryGrowthPercent : options.growthPercent;
+                const step = model.guard ? Math.min(10, configuredStep) : configuredStep;
                 const probeCeiling = model.rate * (1 + step / 100);
                 // Recover towards known capacity at bounded probe speed; otherwise
                 // explore above the currently learned operating point.
                 target =
-                    prediction !== undefined && prediction > model.rate
+                    prediction !== undefined && prediction > model.rate + rateEpsilon
                         ? Math.min(prediction, probeCeiling)
                         : probeCeiling;
                 next.reason = nearBoundary ? 'error-boundary-probe' : 'error-free-throughput-probe';
@@ -129,7 +140,19 @@ export function learnErrorBoundary(
             }
         }
     }
+    if (Math.abs(target - model.rate) <= rateEpsilon) target = model.rate;
     next.rate = target;
+    if (target < model.rate && model.guard) {
+        const now = (observation.observedWindow ?? observation.window) * observation.windowMs;
+        next.guard = {
+            ...model.guard,
+            lastCutAt: now,
+            holdUntil: now + Math.max(6000, observation.windowMs * 3),
+            growthAllowed: false,
+            warningWindows: 0,
+            unusedWindows: 0
+        };
+    }
     if (target !== model.rate) {
         probe.generation++;
         probe.changedWindow = observation.observedWindow ?? observation.window;
@@ -144,7 +167,11 @@ export function learnErrorBoundary(
         const qualified =
             failure > 0
                 ? n >= options.minReplies
-                : current && !observation.skipped && achieved >= applied * 0.75 && !!observation.demand;
+                : current &&
+                  (!model.guard || model.guard.growthAllowed) &&
+                  !observation.skipped &&
+                  achieved >= applied * 0.75 &&
+                  !!observation.demand;
         const oldQualified = cell?.qualifiedMessages || 0;
         const knownRate = oldQualified ? cell.recommendedRate : 0;
         const safeRate = failure ? Math.min(next.rate, applied * (1 - options.backoffPercent / 100)) : applied;

@@ -10,6 +10,8 @@ const { JwtService } = require('@nestjs/jwt');
 const Redis = require('ioredis');
 const WebSocket = require('ws');
 const { createTestKafka } = require('./test-kafka.cjs');
+const { SilentOverload, profileFromEnv } = require('./silent-overload.cjs');
+const { fiveMinutePhases, validateSchedule, phaseAt } = require('./load-schedule.cjs');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const until = async (fn, timeout = 20000) => {
     const end = Date.now() + timeout;
@@ -19,6 +21,7 @@ const until = async (fn, timeout = 20000) => {
     }
 };
 async function scenario(name, options, output) {
+    if (options.loadPhases) validateSchedule(options.loadPhases, options.seconds, options.users);
     const uri = process.env.OBF_TEST_REDIS_URI;
     assert(uri && ['127.0.0.1', 'localhost'].includes(new URL(uri).hostname), 'Explicit loopback Redis required');
     const prefix = `obf-adaptive-experiment-${randomUUID()}`,
@@ -41,6 +44,7 @@ async function scenario(name, options, output) {
         callbackErrors = 0,
         finished = false;
     const arrivals = [];
+    const silentOverload = options.kind === 'silent-overload' ? new SilentOverload(options.silentProfile) : null;
     const schedule = (fn, ms) => {
         const timer = setTimeout(() => {
             timers.delete(timer);
@@ -85,14 +89,19 @@ async function scenario(name, options, output) {
                 return;
             }
             const overload = options.kind === 'drop' && age >= 15 && age < 40 && arrivals.length > options.capacity;
-            const shouldDrop = overload && received % 2 === 0;
-            const replyMs = ['error-boundary', 'healthy-jitter'].includes(options.kind)
-                ? options.replyMs + [0, 40, -20, 30, -10][received % 5]
-                : options.kind === 'gradual'
-                  ? options.replyMs + Math.max(0, arrivals.length - options.capacity) * 12
-                  : options.kind === 'slow'
-                    ? options.replyMs + Math.max(0, active - options.capacity) * 90
-                    : options.replyMs;
+            const silent = silentOverload?.observe(arrivals.length);
+            const llm = !!options.llmEvery && received % options.llmEvery === options.llmEvery - 1;
+            const shouldDrop = !llm && (silent ? silent.shouldDrop : overload && received % 2 === 0);
+            const normalReplyMs = silent
+                ? silent.replyMs
+                : ['error-boundary', 'healthy-jitter'].includes(options.kind)
+                  ? options.replyMs + [0, 40, -20, 30, -10][received % 5]
+                  : options.kind === 'gradual'
+                    ? options.replyMs + Math.max(0, arrivals.length - options.capacity) * 12
+                    : options.kind === 'slow'
+                      ? options.replyMs + Math.max(0, active - options.capacity) * 90
+                      : options.replyMs;
+            const replyMs = llm ? Math.max(normalReplyMs, 10000 + (received % 3) * 1000) : normalReplyMs;
             events.push({
                 event: 'received',
                 at: now,
@@ -100,7 +109,9 @@ async function scenario(name, options, output) {
                 active,
                 arrivalRate: arrivals.length,
                 replyMs,
-                shouldDrop
+                shouldDrop,
+                llm,
+                ...(silent ? { lossFraction: silent.lossFraction, tail: silent.tail } : {})
             });
             schedule(() => {
                 events.push({ event: 'ack', at: Date.now(), id: a.id });
@@ -108,9 +119,19 @@ async function scenario(name, options, output) {
             }, options.ackMs);
             if (shouldDrop) {
                 dropped++;
-                schedule(() => {
-                    active--;
-                }, options.replyMs);
+                events.push({
+                    event: 'dropped',
+                    at: now,
+                    id: a.id,
+                    arrivalRate: arrivals.length,
+                    reason: silent ? 'silent-throughput-overload' : 'timed-drop-window'
+                });
+                schedule(
+                    () => {
+                        active--;
+                    },
+                    silent ? replyMs : options.replyMs
+                );
                 return;
             }
             schedule(() => {
@@ -203,9 +224,10 @@ async function scenario(name, options, output) {
             BOT_ADAPTIVE_ENABLED: options.adaptive ? 'true' : 'false',
             DISPATCH_ELASTIC_ENABLED: options.adaptive && !options.workers ? 'true' : 'false',
             BOT_ADAPTIVE_STRATEGY: process.env.TEST_ADAPTIVE_STRATEGY || 'errors',
-            BOT_ADAPTIVE_INITIAL_RATE: '8',
+            BOT_ADAPTIVE_GUARD_ENABLED: process.env.TEST_ADAPTIVE_GUARD_ENABLED || 'true',
+            BOT_ADAPTIVE_INITIAL_RATE: String(options.initialRate || 8),
             BOT_ADAPTIVE_WINDOW_MS: String(options.windowMs || 1000),
-            BOT_ADAPTIVE_REPLY_TIMEOUT_MS: '1500',
+            BOT_ADAPTIVE_REPLY_TIMEOUT_MS: String(options.replyTimeoutMs || 1500),
             BOT_ADAPTIVE_RETENTION_SECONDS: '600',
             DISPATCH_WORKER_RSS_LIMIT_MB: '384',
             BOT_DISPATCH_RATE_PER_SECOND: '0'
@@ -232,9 +254,10 @@ async function scenario(name, options, output) {
             });
             return { conv, token, replies, ws };
         };
-        const clients = options.rampSeconds
-            ? Array.from({ length: options.users || 20 }, () => null)
-            : await Promise.all(Array.from({ length: options.users || 20 }, openClient));
+        const clients =
+            options.rampSeconds || options.loadPhases
+                ? Array.from({ length: options.users || 20 }, () => null)
+                : await Promise.all(Array.from({ length: options.users || 20 }, openClient));
         // Match workload phase within Redis observation windows for paired cold-start comparisons.
         if (options.windowPhaseMs !== undefined) {
             const time = await redis.time();
@@ -243,6 +266,7 @@ async function scenario(name, options, output) {
             await sleep((options.windowPhaseMs - (now % windowMs) + windowMs) % windowMs);
         }
         let polling = false;
+        let lastPhase = null;
         observer = setInterval(() => {
             if (polling) return;
             polling = true;
@@ -255,9 +279,33 @@ async function scenario(name, options, output) {
                 );
                 const modelKeys = await redis.keys(`${prefix}:adaptive:v1:bot:*:model`);
                 const models = modelKeys.length ? (await redis.mget(...modelKeys)).map(v => JSON.parse(v)) : [];
+                const elapsedSeconds = (Date.now() - start) / 1000;
+                const phase = options.loadPhases ? phaseAt(options.loadPhases, elapsedSeconds) : undefined;
+                if (options.loadPhases && (phase?.startSeconds ?? 'drain') !== lastPhase) {
+                    lastPhase = phase?.startSeconds ?? 'drain';
+                    const change = {
+                        event: 'load-phase',
+                        at: Date.now(),
+                        seconds: elapsedSeconds,
+                        users: phase?.users ?? 0,
+                        draining: !phase
+                    };
+                    events.push(change);
+                    console.log(
+                        JSON.stringify({
+                            ...change,
+                            received,
+                            dropped,
+                            rate: models[0]?.rate,
+                            controllerFailures: models[0]?.failures,
+                            controllerReplyMs: models[0]?.previousReplyMs
+                        })
+                    );
+                }
                 snapshots.push({
                     at: Date.now(),
                     seconds: (Date.now() - start) / 1000,
+                    targetUsers: options.loadPhases ? (phase?.users ?? 0) : options.users || 20,
                     loads,
                     models,
                     received,
@@ -280,10 +328,18 @@ async function scenario(name, options, output) {
         await Promise.all(
             clients.map(async (client, index) => {
                 if (options.rampSeconds) await sleep((index * options.rampSeconds * 1000) / clients.length);
-                if (!client) client = await openClient();
+                if (!client && !options.loadPhases) client = await openClient();
                 let first = true,
                     sequence = 0;
                 while (Date.now() < end) {
+                    if (
+                        options.loadPhases &&
+                        index >= (phaseAt(options.loadPhases, (Date.now() - start) / 1000)?.users ?? 0)
+                    ) {
+                        await sleep(50);
+                        continue;
+                    }
+                    if (!client) client = await openClient();
                     if (
                         options.messagesPerConversation &&
                         sequence &&
@@ -293,6 +349,7 @@ async function scenario(name, options, output) {
                         client = await openClient();
                         first = true;
                     }
+                    if (Date.now() >= end) break;
                     const firstInConversation = first;
                     const begin = Date.now();
                     const response = await fetch(`${api.url}/v3/directline/conversations/${client.conv}/activities`, {
@@ -325,7 +382,7 @@ async function scenario(name, options, output) {
                     assert.deepEqual(Object.keys(value), ['id']);
                     const ack = events.find(x => x.event === 'ack' && x.id === value.id);
                     if (!ack || Date.now() < ack.at) prematureAcks++;
-                    const waitEnd = Date.now() + 1800;
+                    const waitEnd = Date.now() + (options.clientReplyWaitMs || 1800);
                     while (!client.replies.has(value.id) && Date.now() < waitEnd) await sleep(10);
                     if (client.replies.has(value.id)) {
                         successes++;
@@ -350,6 +407,7 @@ async function scenario(name, options, output) {
                             ackAt,
                             status: response.status,
                             id: value.id,
+                            completedAt: Date.now(),
                             missingReply: true
                         });
                     }
@@ -368,11 +426,16 @@ async function scenario(name, options, output) {
         const result = {
             name,
             ...options,
+            startedAtMs: start,
+            workloadEndAtMs: end,
             actualWindowPhaseMs: start % Number(env.BOT_ADAPTIVE_WINDOW_MS),
             received,
             successfulReplies: successes,
             missingReplies: missing,
             rejectedAttempts: rejected,
+            droppedReplies: dropped,
+            legitimateLlmRequests: events.filter(e => e.event === 'received' && e.llm).length,
+            maxObservedArrivalRate: events.reduce((max, e) => Math.max(max, e.arrivalRate || 0), 0),
             strategy: process.env.TEST_ADAPTIVE_STRATEGY || 'errors',
             httpErrors,
             callbackErrors,
@@ -386,19 +449,58 @@ async function scenario(name, options, output) {
             events: events.length,
             samples: snapshots.length
         };
+        fs.writeFileSync(path.join(output, `${name}.json`), JSON.stringify(result, null, 2));
+        fs.writeFileSync(
+            path.join(output, `${name}-trace.json`),
+            JSON.stringify({ snapshots, events, rtts, exchanges })
+        );
         if (callbackErrors || prematureAcks)
             fs.writeFileSync(
                 path.join(output, `${name}-failed-trace.json`),
                 JSON.stringify({ result, events, snapshots })
             );
         if (callbackErrors) console.error(JSON.stringify(events.filter(x => x.event === 'callback-error').slice(0, 2)));
+        if (silentOverload) {
+            // Every synthetic loss must still ACK successfully, never callback,
+            // and expire through the real controller rather than injecting feedback.
+            const dropIds = new Set(events.filter(e => e.event === 'dropped').map(e => e.id));
+            assert.equal(rejected, 0);
+            for (const id of dropIds) {
+                assert(events.some(e => e.event === 'ack' && e.id === id));
+                assert(!events.some(e => e.event === 'reply' && e.id === id));
+            }
+            assert.equal(missing, dropped, 'Healthy but slow replies must not be classified as missing');
+            if (options.adaptive) {
+                assert.equal(
+                    models.reduce((sum, m) => sum + m.failures, 0),
+                    dropped,
+                    'Dropped callbacks must reach real reply-timeout feedback exactly once'
+                );
+            }
+        }
+        if (options.llmEvery) {
+            const llmIds = events.filter(e => e.event === 'received' && e.llm).map(e => e.id);
+            const replyIds = new Set(events.filter(e => e.event === 'reply' && e.status < 300).map(e => e.id));
+            assert(llmIds.length > 0, 'LLM fixture must actually exercise delayed replies');
+            assert(
+                llmIds.every(id => replyIds.has(id)),
+                'Every legitimate LLM callback must arrive'
+            );
+            if (name === 'healthy-long-llm') {
+                assert.equal(missing, 0);
+                assert.equal(httpErrors, 0);
+                assert(
+                    models.every(m => m.rate >= options.initialRate),
+                    'Healthy LLM traffic must not collapse the allowance during drain'
+                );
+                assert.equal(
+                    models.reduce((sum, m) => sum + m.failures, 0),
+                    0
+                );
+            }
+        }
         assert.equal(callbackErrors, 0);
         assert.equal(prematureAcks, 0);
-        fs.writeFileSync(path.join(output, `${name}.json`), JSON.stringify(result, null, 2));
-        fs.writeFileSync(
-            path.join(output, `${name}-trace.json`),
-            JSON.stringify({ snapshots, events, rtts, exchanges })
-        );
         console.log(JSON.stringify(result));
         return result;
     } finally {
@@ -432,6 +534,88 @@ async function main() {
     const output = path.resolve(process.argv[2] || '/tmp/obf-adaptive');
     fs.mkdirSync(output, { recursive: true });
     const cases = [
+        [
+            'varying-llm-overload',
+            {
+                kind: 'silent-overload',
+                adaptive: true,
+                ackMs: 5,
+                silentProfile: profileFromEnv(process.env),
+                llmEvery: 10,
+                users: 100,
+                loadPhases: fiveMinutePhases,
+                workers: 12,
+                workerReplicas: 5,
+                partitions: 32,
+                windowMs: 2000,
+                messagesPerConversation: 3,
+                initialRate: 78,
+                replyTimeoutMs: 30000,
+                clientReplyWaitMs: 31000,
+                seconds: 300
+            }
+        ],
+        [
+            'healthy-long-llm',
+            {
+                kind: 'healthy-jitter',
+                adaptive: true,
+                ackMs: 5,
+                replyMs: 500,
+                capacity: 1000,
+                llmEvery: 1,
+                users: 100,
+                workers: 12,
+                workerReplicas: 5,
+                partitions: 32,
+                windowMs: 2000,
+                messagesPerConversation: 3,
+                initialRate: 8,
+                replyTimeoutMs: 30000,
+                clientReplyWaitMs: 31000,
+                seconds: 60
+            }
+        ],
+        [
+            'varying-silent-overload',
+            {
+                kind: 'silent-overload',
+                adaptive: true,
+                ackMs: 5,
+                silentProfile: profileFromEnv(process.env),
+                users: 100,
+                loadPhases: fiveMinutePhases,
+                workers: 12,
+                workerReplicas: 5,
+                partitions: 32,
+                windowMs: 2000,
+                messagesPerConversation: 3,
+                initialRate: 78,
+                replyTimeoutMs: 30000,
+                clientReplyWaitMs: 31000,
+                seconds: 300
+            }
+        ],
+        [
+            'silent-overload',
+            {
+                kind: 'silent-overload',
+                adaptive: true,
+                ackMs: 5,
+                silentProfile: profileFromEnv(process.env),
+                users: 100,
+                workers: 12,
+                workerReplicas: 5,
+                partitions: 32,
+                windowMs: 2000,
+                rampSeconds: 10,
+                messagesPerConversation: 3,
+                initialRate: 78,
+                replyTimeoutMs: 30000,
+                clientReplyWaitMs: 31000,
+                seconds: 90
+            }
+        ],
         [
             'cold-ramp',
             {

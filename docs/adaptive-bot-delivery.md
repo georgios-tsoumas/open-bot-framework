@@ -182,6 +182,10 @@ Models are polled in rotating batches of 64 connections per worker tick, with bo
 
 ## Local experiment
 
+For successful HTTP ACKs followed by load-dependent delay and missing callbacks,
+see the [silent-overload emulator](silent-overload-emulator.md). It exercises real
+reply-timeout feedback without changing the controller or sending production traffic.
+
 Use `OBF_TEST_REDIS_URI=redis://127.0.0.1:16379/13 OBF_TEST_KAFKA_BROKERS=127.0.0.1:19092 node load-tests/resilience/adaptive-delivery.cjs <output-directory>` after building. The harness requires loopback Redis/Kafka, creates isolated topics/prefixes, starts a real API, gateway and two workers, and accepts only its local bot callback origins. It exercises fast replies with slow ACKs, increasing processing delay, a gradual rate-dependent reply delay, and fast replies selectively lost during an overload phase. `TEST_ADAPTIVE_CASE` selects one case and `TEST_ADAPTIVE_SECONDS` overrides its traffic duration. It records model snapshots and worker-slot counts for inspection. Production is not part of this test.
 
 ## Paired discovery experiment
