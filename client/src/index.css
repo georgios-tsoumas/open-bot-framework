@@ -4,25 +4,25 @@
 
 @layer base {
   :root {
-    --surface: 249 250 251;        /* gray-50 */
+    --surface: 245 247 251;        /* gray-50 */
     --surface-muted: 243 244 246;  /* gray-100 */
     --surface-raised: 255 255 255; /* white */
     --border: 229 231 235;         /* gray-200 */
     --border-strong: 209 213 219;  /* gray-300 */
     --content: 17 24 39;           /* gray-900 */
     --content-muted: 75 85 99;     /* gray-600 */
-    --content-subtle: 156 163 175; /* gray-400 */
+    --content-subtle: 100 116 139; /* gray-400 */
   }
 
   .dark {
-    --surface: 9 11 17;            /* near-black */
+    --surface: 12 16 24;            /* near-black */
     --surface-muted: 17 20 28;
-    --surface-raised: 24 27 36;
+    --surface-raised: 19 25 36;
     --border: 38 42 54;
     --border-strong: 55 60 75;
     --content: 245 246 250;
     --content-muted: 161 167 184;
-    --content-subtle: 110 116 134;
+    --content-subtle: 148 157 177;
   }
 
   html, body {
@@ -37,3 +37,18 @@
     font-family: 'JetBrains Mono', source-code-pro, Menlo, Monaco, Consolas, 'Courier New', monospace;
   }
 }
+
+@layer components {
+  .ops-panel { @apply rounded-2xl border border-border bg-surface-raised p-5 shadow-sm; }
+  .ops-toolbar { @apply rounded-xl border border-border bg-surface-raised px-4 py-3; }
+  .ops-eyebrow { @apply text-[10px] font-semibold uppercase tracking-[.15em] text-content-muted; }
+  .ops-pill { @apply inline-flex items-center gap-2 rounded-full border border-border px-2.5 py-1 text-[10px] font-medium whitespace-nowrap; }
+  .ops-icon { @apply flex items-center justify-center rounded-lg border border-border bg-surface-raised p-2.5 text-content-muted hover:text-content transition-colors; }
+  .ops-select { @apply rounded-lg border border-border bg-surface px-3 py-2 text-sm text-content max-w-full; }
+  .ops-notice { @apply rounded-xl border border-amber-500/25 bg-amber-500/5 px-4 py-3 text-sm text-content-muted; }
+  .ops-table { @apply w-full text-left text-xs; }
+  .ops-table th { @apply border-b border-border py-3 pr-5 text-content-muted font-medium whitespace-nowrap; }
+  .ops-table td { @apply border-b border-border/50 py-3.5 pr-5; }
+  .ops-table tbody tr:last-child td { @apply border-0; }
+}
+@layer base { :focus-visible { @apply outline outline-2 outline-offset-2 outline-primary-500; } }

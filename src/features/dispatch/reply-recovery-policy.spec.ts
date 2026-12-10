@@ -105,36 +105,35 @@ it('uses fresh actual replies without declaring pending LLM requests successful'
     let m = state(20);
     m = guardReplyPressure(m, signal(m, 101, { generationSent: 100, generationOk: 85 }), options);
     m = guardReplyPressure(m, signal(m, 102, { generationSent: 120, generationOk: 105 }), options);
-    expect(m.rate).toBe(22);
+    expect(m.rate).toBe(24); // Four extra requests/second for a two-second, eight-request budget.
     expect(m.successes).toBe(0);
     expect(m.failures).toBe(0);
     expect(m.cells).toEqual({});
     expect(m.recovery?.verifiedRate).toBe(0);
 });
 
-it('bounds all provisional increases together until complete evidence raises the anchor', () => {
+it('charges pending work from every generation against the exploration budget', () => {
     let m = state(20);
-    for (let w = 101; w <= 125; w++) m = guardReplyPressure(m, signal(m, w), options);
+    m.recovery!.replyProfile = { bins: { 4: 90, 44: 10 }, samples: 100 };
+    for (let w = 101; w <= 110; w++) m = guardReplyPressure(m, signal(m, w, { latestOk: 20, pending: 50 }), options);
+    expect(m.rate).toBe(20);
+    expect(m.reason).toBe('probe-exposure-budget-hold');
+    expect(m.recovery?.probeExposure).toBe(10);
+    expect(m.recovery?.probeBudget).toBe(10);
+    expect(m.errorProbe?.generation).toBe(0);
+    for (let w = 111; w <= 112; w++) m = guardReplyPressure(m, signal(m, w, { latestOk: 20, pending: 40 }), options);
     expect(m.rate).toBe(25);
-    expect(m.reason).toBe('awaiting-complete-capacity-evidence');
-    m = rememberCapacity(m, cohort(120, 25), 8);
-    m = rememberCapacity(m, cohort(121, 25), 8);
-    expect(m.recovery?.verifiedRate).toBe(25);
-    for (let w = 126; w <= 132; w++) m = guardReplyPressure(m, signal(m, w), options);
-    expect(m.rate).toBeGreaterThan(25);
-    expect(m.rate).toBeLessThanOrEqual(31.25);
+    expect(m.recovery?.verifiedRate).toBe(0);
 });
 
-it.each([
-    { generationSent: 100, generationOk: 75 },
-    { generationFailed: 1 },
-    { generationSkipped: 1 },
-    { generationStartedAt: now(102) - 1000 }
-])('holds growth with insufficient or tainted generation evidence: %j', extra => {
-    let m = state(20);
-    for (let w = 101; w <= 102; w++) m = guardReplyPressure(m, signal(m, w, extra), options);
-    expect(m.rate).toBe(20);
-});
+it.each([{ generationFailed: 1 }, { generationSkipped: 1 }, { generationStartedAt: now(102) - 1000 }])(
+    'holds growth with insufficient or tainted generation evidence: %j',
+    extra => {
+        let m = state(20);
+        for (let w = 101; w <= 102; w++) m = guardReplyPressure(m, signal(m, w, extra), options);
+        expect(m.rate).toBe(20);
+    }
+);
 
 it('does not count the same completed replies as fresh evidence in multiple windows', () => {
     let m = state(20);
@@ -174,10 +173,57 @@ it('complete-cohort accounting cannot independently perform a second increase', 
     let m = state(20);
     m = guardReplyPressure(m, signal(m, 101), options);
     m = guardReplyPressure(m, signal(m, 102), options);
-    expect(m.rate).toBe(22);
+    expect(m.rate).toBe(24);
     m = learnErrorBoundary(m, cohort(101, 20), options);
     m = learnErrorBoundary(m, cohort(102, 20), options);
-    expect(m.rate).toBe(22);
+    expect(m.rate).toBe(24);
     expect(m.successes).toBe(80);
     expect(m.recovery?.verifiedRate).toBe(20);
+});
+
+it('preserves fresh reply evidence across a small generation change without an eighty-percent gate', () => {
+    let m = state(20);
+    m = guardReplyPressure(m, signal(m, 101, { latestOk: 20, generationSent: 100, generationOk: 50 }), options);
+    m.errorProbe!.generation++;
+    m = guardReplyPressure(
+        m,
+        signal(m, 102, {
+            latestOk: 20,
+            generationSent: 20,
+            generationOk: 8,
+            generationStartedAt: now(102) - 1000
+        }),
+        options
+    );
+    expect(m.rate).toBe(24);
+    expect(m.successes).toBe(0);
+    expect(m.recovery?.verifiedRate).toBe(0);
+    expect(m.recovery?.unresolved).toBe(12);
+});
+
+it('does not create new generations for tiny increases near the exposure budget', () => {
+    let m = state(20);
+    for (let w = 101; w <= 110; w++) m = guardReplyPressure(m, signal(m, w, { latestOk: 20, pending: 17.9 }), options);
+    expect(m.rate).toBe(20);
+    expect(m.errorProbe?.generation).toBe(0);
+});
+
+it('quiet pacing preserves the generation and capacity anchor', () => {
+    let m = state(78);
+    for (let w = 101; w <= 103; w++)
+        m = guardReplyPressure(m, signal(m, w, { sent: 36, currentRps: 6, waiting: 0, demand: 0 }), options);
+    expect(m.rate).toBeCloseTo(8.1);
+    expect(m.errorProbe?.generation).toBe(0);
+    expect(m.recovery?.anchorRate).toBe(78);
+    expect(m.recovery?.verifiedRate).toBe(0);
+    expect(m.recovery?.pacingMode).toBe('quiet');
+});
+
+it('accumulates sparse fresh replies instead of requiring eight completions in every window', () => {
+    let m = state(2, 8);
+    m = guardReplyPressure(m, signal(m, 101, { latestOk: 4, pending: 2 }), options);
+    expect(m.rate).toBe(2);
+    m = guardReplyPressure(m, signal(m, 102, { latestOk: 4, pending: 2 }), options);
+    expect(m.rate).toBe(2.5);
+    expect(m.successes).toBe(0);
 });

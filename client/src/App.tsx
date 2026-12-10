@@ -1,4 +1,5 @@
 import React from 'react';
+import { OperationsPage } from '@/pages/OperationsPage';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AuthProvider } from '@/context/AuthContext';
 import { ThemeProvider } from '@/context/ThemeContext';
@@ -26,7 +27,8 @@ export const App: React.FC = () => {
                 </RequireAuth>
               }
             >
-              <Route index element={<Navigate to="/bots" replace />} />
+              <Route index element={<Navigate to="/dashboard" replace />} />
+              <Route path="/dashboard" element={<OperationsPage />} />
               <Route path="/bots" element={<BotsListPage />} />
               <Route path="/bots/:botId" element={<BotDetailsPage />} />
               <Route path="/bots/:botId/credentials" element={<CredentialsPage />} />

@@ -1,3 +1,4 @@
+import { RedisCommands } from '../redis/redis-commands';
 import {
     BadRequestException,
     ConflictException,
@@ -327,12 +328,8 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
                 jobId,
                 data: { ...data, deadline: data.deadline ?? data.queuedAt + this.maxAgeMs }
             };
-            const raw = (await this.redis.eval(
-                `local old = redis.call('GET',KEYS[1]); if old then return old end
-                 if redis.call('ZCARD',KEYS[2]) >= tonumber(ARGV[1]) then return false end
-                 redis.call('SET',KEYS[1],ARGV[2],'EX',ARGV[3]);
-                 redis.call('ZADD',KEYS[2],ARGV[4],ARGV[5]); return ARGV[2]`,
-                2,
+            const raw = (await RedisCommands.enqueueReceipt.execute(
+                this.redis,
                 receiptKey,
                 this.admissionKey(),
                 this.maxPending,

@@ -8,6 +8,6 @@ import { StackHealthService } from './stack-health.service';
 @Module({
     controllers: [HealthController],
     providers: [DrainStateService, SocketLoadService, ProcessLoadService, StackHealthService],
-    exports: [DrainStateService, SocketLoadService, ProcessLoadService]
+    exports: [DrainStateService, SocketLoadService, ProcessLoadService, StackHealthService]
 })
 export class HealthModule {}

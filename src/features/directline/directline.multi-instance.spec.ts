@@ -1,4 +1,5 @@
 import { HttpModule } from '@nestjs/axios';
+import { RedisCommands } from '../redis/redis-commands';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { FastifyAdapter, NestFastifyApplication } from '@nestjs/platform-fastify';
@@ -428,9 +429,9 @@ integration('DirectLine across two HTTP/WebSocket replicas and real Redis', () =
         const token = tokenFor(conv);
         const live = await stream(0, conv, token);
         const redis = clients[2];
-        const original = redis.eval.bind(redis) as (...args: Parameters<Redis['eval']>) => Promise<unknown>;
-        const resend = jest.spyOn(redis, 'eval').mockImplementationOnce(async (...args) => {
-            // Emulate a lost acknowledgement: Redis commits, then ioredis resends identical EVAL arguments.
+        const original = RedisCommands.publishActivity.execute.bind(RedisCommands.publishActivity);
+        const resend = jest.spyOn(RedisCommands.publishActivity, 'execute').mockImplementationOnce(async (...args) => {
+            // Emulate a lost acknowledgement: Redis commits, then the same command is resent.
             await original(...args);
             return original(...args);
         });

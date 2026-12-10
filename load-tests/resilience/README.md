@@ -1,5 +1,10 @@
 # Controlled bot and connection experiments
 
+For successful deliveries with a slow minority and failing bot health, see the
+[minority-tail emulator](../../docs/minority-tail-emulator.md). It includes a
+separate legitimate 10–12-second LLM control and reports protection failures
+independently of delivery success.
+
 For Kafka v2, use `TEST_V2=1` and `OBF_TEST_KAFKA_BROKERS=127.0.0.1:19092`. The harness starts one API, one Kafka worker and one gateway, creates a dedicated test topic and deletes it afterward. The default is 32 Kafka partitions and 256 bot calls per worker; override `KAFKA_DISPATCH_PARTITIONS` / `DISPATCH_CONCURRENCY` explicitly. `v2-run.cjs` exercises process failures, and `v2-full-smoke.cjs` boots the real API against PostgreSQL. See [the Kafka guide](../../docs/obf-v2-kafka.md). The default combined-replica mode below is retained for comparison with the immutable previous OBF build.
 
 This harness distinguishes upstream bot acknowledgement failures from delayed bot replies and slow WebSocket readers. It launches three separate Node processes running the real OBF HTTP controllers, conversation service, JWT authorization, activity store, publisher and WebSocket gateway, sharing a dedicated Redis.

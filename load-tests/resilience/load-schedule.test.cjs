@@ -1,6 +1,15 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { fiveMinutePhases, validateSchedule, phaseAt } = require('./load-schedule.cjs');
+const { fiveMinutePhases, rollercoasterPhases, validateSchedule, phaseAt } = require('./load-schedule.cjs');
+
+test('rollercoaster preserves 10 -> 100 -> 50 -> 20 -> 100 at one minute per stage', () => {
+    validateSchedule(rollercoasterPhases, 300, 100);
+    assert.deepEqual(
+        [0, 59.999, 60, 119.999, 120, 180, 240, 299.999].map(t => phaseAt(rollercoasterPhases, t).users),
+        [10, 10, 100, 100, 50, 20, 100, 100]
+    );
+    assert.equal(phaseAt(rollercoasterPhases, 300), undefined);
+});
 test('five-minute schedule changes at exact boundaries and ends at 300 seconds', () => {
     validateSchedule(fiveMinutePhases, 300, 100);
     assert.deepEqual(

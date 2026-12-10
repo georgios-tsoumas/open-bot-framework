@@ -18,8 +18,8 @@ pending work successful, and keeps completed learning from waiting behind an
 unrelated slow LLM reply. See [recovery behavior and measurements](careful-adaptive-delivery.md).
 
 The error-only discovery description below applies when
-`BOT_ADAPTIVE_GUARD_ENABLED=false`. With the default guard, exploration is at most
-10% and recovery toward recently proven capacity at most 25%, with at least two
+`BOT_ADAPTIVE_GUARD_ENABLED=false`. With the default guard, exploration and recovery
+are at most 25%, further limited by extra outstanding-reply exposure, with at least two
 healthy observation windows. Broad delay or aged-pending pressure can hold or
 reduce admission before a reply is classified as failed. Smaller configured
 growth limits still apply. Elastic worker slots remain a separate opt-in.

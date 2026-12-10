@@ -1,4 +1,5 @@
 import { Logger } from '@nestjs/common';
+import { RedisCommands } from '../redis/redis-commands';
 import { ConfigService } from '@nestjs/config';
 import apm from '../../apm';
 import { ActivityStoreService } from '../directline/activity-store.service';
@@ -38,6 +39,7 @@ describe('DispatchWorkerService failure reporting', () => {
 
     beforeEach(() => {
         evaluate.mockReset();
+        jest.spyOn(RedisCommands.finalizeDelivery, 'execute').mockImplementation(evaluate);
         worker = new DispatchWorkerService(dispatch, {} as ActivityStoreService) as unknown as Internals;
         error = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
         warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);

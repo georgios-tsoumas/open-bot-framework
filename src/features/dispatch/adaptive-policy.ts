@@ -78,6 +78,22 @@ export interface AdaptiveModel {
     probe?: ProbeState;
 }
 export interface RecoveryState {
+    drainRequired?: boolean;
+    drainHealthyWindows?: number;
+    backlogExpectedSlow?: number;
+    backlogObservedSlow?: number;
+    backlogExcess?: number;
+    lastBacklogPending?: number;
+    pressureKeepFraction?: number;
+    replyProfile?: { bins: Record<string, number>; samples: number };
+    expectedSlowPending?: number;
+    observedSlowPending?: number;
+    excessSlowPending?: number;
+    probeBudget?: number;
+    probeExposure?: number;
+    feedbackHorizonMs?: number;
+    freshEvidenceReplies?: number;
+    pacingMode?: 'quiet' | 'active';
     capacityTtlMs: number;
     verifiedRate: number;
     verifiedAt: number;

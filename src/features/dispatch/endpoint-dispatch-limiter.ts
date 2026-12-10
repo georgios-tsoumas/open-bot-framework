@@ -1,3 +1,4 @@
+import { RedisCommands } from '../redis/redis-commands';
 import { ConfigService } from '@nestjs/config';
 import { createHash } from 'crypto';
 import Redis from 'ioredis';
@@ -37,21 +38,8 @@ export class EndpointDispatchLimiter {
     /** Zero grants one permit; a positive result is the earliest useful retry delay, not a reservation. */
     async acquire(endpoint: string, bypassStaticRate = false): Promise<number> {
         return Number(
-            await this.redis.eval(
-                `local clock = redis.call('TIME'); local now = tonumber(clock[1])*1000 + tonumber(clock[2])/1000;
-                 local rate = tonumber(ARGV[1]); local burst = tonumber(ARGV[2]);
-                 local blocked = tonumber(redis.call('HGET',KEYS[1],'blocked') or '0');
-                 if blocked > now then return math.ceil(blocked-now) end
-                 if rate == 0 then return 0 end
-                 local tokens = math.min(burst,tonumber(redis.call('HGET',KEYS[1],'tokens') or burst));
-                 local stamp = tonumber(redis.call('HGET',KEYS[1],'stamp') or now);
-                 tokens = math.min(burst,tokens + math.max(0,now-stamp)*rate/1000);
-                 local delay = 0;
-                 if tokens >= 1 then tokens = tokens-1 else delay = math.ceil((1-tokens)*1000/rate) end
-                 redis.call('HSET',KEYS[1],'tokens',tokens,'stamp',now);
-                 redis.call('PEXPIRE',KEYS[1],math.max(60000,math.ceil(burst*1000/rate)+1000));
-                 return delay`,
-                1,
+            await RedisCommands.reserveEndpoint.execute(
+                this.redis,
                 this.key(endpoint),
                 bypassStaticRate ? 0 : this.rate,
                 this.burst
@@ -63,13 +51,8 @@ export class EndpointDispatchLimiter {
     async feedback(endpoint: string, status: number | undefined, retryAfter: unknown): Promise<boolean> {
         if (status !== 429 && status !== 503) return false;
         const delay = Math.max(this.backoffMs, retryAfterMilliseconds(retryAfter));
-        await this.redis.eval(
-            `local clock = redis.call('TIME'); local now = tonumber(clock[1])*1000 + tonumber(clock[2])/1000;
-             local blocked = math.max(now+tonumber(ARGV[1]),tonumber(redis.call('HGET',KEYS[1],'blocked') or '0'));
-             redis.call('HSET',KEYS[1],'blocked',blocked,'tokens',0,'stamp',blocked);
-             redis.call('PEXPIRE',KEYS[1],math.ceil(blocked-now)+math.max(60000,tonumber(ARGV[2])));
-             return 1`,
-            1,
+        await RedisCommands.cooldownEndpoint.execute(
+            this.redis,
             this.key(endpoint),
             delay,
             this.rate ? Math.ceil((this.burst * 1000) / this.rate) + 1000 : 60000

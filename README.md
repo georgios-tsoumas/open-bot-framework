@@ -60,6 +60,7 @@ Bots and chat front ends built for Microsoft Bot Framework expect two HTTP surfa
 - **Shared backpressure**: optional per-endpoint rate and burst budget shared across all worker replicas, plus a shared cooldown after bot `429`/`503`.
 - **Experimental adaptive delivery** (opt-in): learns a per-bot sending rate from actual reply delay and failure rate. Enabling it includes reply-pressure protection and bounded recovery toward recently proven capacity, with optional elastic worker slots.
 - **Horizontally scalable gateways**: replies are stored in Redis streams and fanned out by pub/sub, so any replica can receive a bot callback and any gateway can hold the client's socket. Reconnecting clients replay what they missed.
+- **Operations dashboard**: per-connection throughput, actual reply latency, backpressure, decision reasons and fleet capacity, with bounded shared Redis history. See [the dashboard guide](docs/operations-dashboard.md).
 - **Admin UI** (React + Vite) served by the API, plus an admin REST API protected by a bcrypt-hashed admin password and JWT.
 - **Attachments** stored in any S3-compatible object store.
 - **Database agnostic schema**: TypeORM migrations for PostgreSQL and MySQL, run automatically at API startup.
@@ -110,7 +111,7 @@ flowchart LR
 | API | `src/main.ts` (`AppModule`) | Direct Line REST API, bot callbacks, token issuing, admin API and UI, attachment upload, combined health and metrics. Produces dispatch records to Kafka and waits for the bot's acknowledgement receipt. Runs database migrations on startup. |
 | Dispatch worker | `src/main-worker.ts` (`WorkerModule`) | Kafka consumer. Schedules one send at a time per conversation, applies rate limits, retries and adaptive admission, POSTs activities to the bot, and writes receipts to Redis. |
 | WebSocket gateway | `src/main-gateway.ts` (`GatewayModule`) | Serves `/v3/directline/conversations/{id}/stream` on `SOCKET_PORT`, authenticates stream tokens, replays stored activities after the client's watermark, and forwards live activities from Redis pub/sub. Needs only Redis and `JWT_SECRET`. |
-| Admin UI | `client/` | React 18 + Vite + Tailwind app for managing bots, client credentials and Web Chat channels. Built into `client/dist` and served by the API. |
+| Admin UI | `client/` | React 18 + Vite + Tailwind operations dashboard, bot management, client credentials and Web Chat channels. Built into `client/dist` and served by the API. |
 | Redis | external | Activity counters, retained activity streams, pub/sub fan-out, dispatch receipts and admission, conversation ownership, rate-limit counters. |
 | Kafka | external | Durable dispatch log. The topic must exist with exactly `KAFKA_DISPATCH_PARTITIONS` partitions; OBF never creates production topics. |
 | Database | external | Bots (`OpenBot`), bot client credentials (`OpenBotSecret`) and Web Chat channels (`WebChatChannel`). Only the API connects to it. |
@@ -151,7 +152,7 @@ flowchart LR
 │       ├── directline/         # Direct Line REST, bot callbacks, tokens, WebSocket gateway, activity store
 │       ├── dispatch/           # Kafka producer/consumer, scheduler, retries, rate limits, adaptive delivery
 │       ├── health/             # Health, load, metrics, drain state
-│       ├── redis/              # Redis command and subscriber clients
+│       ├── redis/              # Typed atomic commands, Lua scripts and Redis clients
 │       ├── atomicity/          # Redis-backed activity counters
 │       ├── storage/            # S3-compatible attachment uploads
 │       └── dummy-response/     # Testing-only in-process bot
@@ -520,7 +521,7 @@ Rate-limit counters live in Redis, so limits hold across replicas.
 | `DISPATCH_MAX_CONCURRENCY` | `max(DISPATCH_CONCURRENCY, 64)` | Upper bound for elastic slots. |
 | `DISPATCH_WORKER_RSS_LIMIT_MB` | `256` | Worker memory pressure threshold for elastic scaling. |
 
-Set only `BOT_ADAPTIVE_ENABLED=true` to activate adaptive delivery with these code defaults; additional adaptive environment variables are optional overrides. Exploration steps are at most 10%, recovery toward recently proven capacity at most 25%, and both require healthy evidence. The 15-second warning grace accommodates the tested 10–12 second replies without shortening their 30-second deadline. Elastic worker slots remain a separate opt-in.
+Set only `BOT_ADAPTIVE_ENABLED=true` to activate adaptive delivery with these code defaults; additional adaptive environment variables are optional overrides. Exploration and recovery steps are at most 25%, limited further by a budget for extra outstanding replies; both require fresh healthy evidence. Small probes retain statistical evidence, and quiet traffic retains recent demonstrated capacity. A learned reply-age distribution distinguishes expected slow LLM replies from an excess of pending replies, alongside the 15-second warning grace. Neither shortens the 30-second reply deadline. Elastic worker slots remain a separate opt-in.
 
 The remaining `BOT_ADAPTIVE_*` tuning variables are listed in [`.env.example`](.env.example) and explained in [docs/adaptive-bot-delivery.md](docs/adaptive-bot-delivery.md). See [measured recovery gains and tradeoffs](docs/careful-adaptive-delivery.md#recovery-verification-on-2026-12-10), including the slower all-LLM initial ramp and remaining first-burst losses.
 
@@ -642,7 +643,9 @@ Use disposable Redis and Kafka instances; the harness creates and deletes its ow
 | [obf-delivery-retries.md](docs/obf-delivery-retries.md) | Ordered at-least-once retry policy and its settings. |
 | [obf-dispatch-backpressure.md](docs/obf-dispatch-backpressure.md) | Shared per-endpoint rate limits, `429`/`503` cooldowns and faster acknowledgements. |
 | [adaptive-bot-delivery.md](docs/adaptive-bot-delivery.md) | Experimental learned per-connection rate control, FIFO admission and elastic workers. |
+| [operations-dashboard.md](docs/operations-dashboard.md) | Live adaptive delivery charts, rate-change reasons, fleet capacity and metric definitions. |
 | [careful-adaptive-delivery.md](docs/careful-adaptive-delivery.md) | Default reply-pressure protection, recovery, legitimate LLM delays and measured tradeoffs. |
+| [redis-command-pattern.md](docs/redis-command-pattern.md) | Typed atomic Redis operations and before/after refactor verification. |
 | [multi-instance.md](docs/multi-instance.md) | Cross-replica delivery, activity IDs, watermarks, replay rules and gateway socket limits. |
 | [dummy-responses.md](docs/dummy-responses.md) | The testing-only void endpoint and dummy bot replies. |
 | [security-maintenance.md](docs/security-maintenance.md) | Dependency auditing, Dependabot, runtime upgrade notes and temporary overrides. |

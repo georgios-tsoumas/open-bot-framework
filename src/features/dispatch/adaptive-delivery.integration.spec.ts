@@ -2,9 +2,11 @@ import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'crypto';
 import Redis from 'ioredis';
 import { AdaptiveDelivery, AdaptiveDispatch } from './adaptive-delivery';
-import { AdaptiveModel } from './adaptive-policy';
+import { AdaptiveModel, ReplyObservation } from './adaptive-policy';
+import { ReplyPressureObservation } from './reply-pressure-policy';
 import { ActivityStoreService } from '../directline/activity-store.service';
 import { Activity } from 'botframework-schema';
+import { RedisCommands } from '../redis/redis-commands';
 const integration = process.env.OBF_TEST_REDIS_URI ? describe : describe.skip;
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 integration('adaptive actual-reply correlation and distributed learning', () => {
@@ -59,6 +61,51 @@ integration('adaptive actual-reply correlation and distributed learning', () => 
         c.set('BOT_ADAPTIVE_REPLY_TIMEOUT_MS', '30000');
         return c;
     };
+    it('collects nonoverlapping completion counts and bounded age evidence from Redis time', async () => {
+        const base = `${prefix}:age-test`;
+        const time = await redis.time();
+        const now = Number(time[0]) * 1000 + Math.floor(Number(time[1]) / 1000);
+        const epoch = Math.floor(now / 2000);
+        await redis.set(`${base}:model`, JSON.stringify({ rate: 20 }));
+        await redis.hset(`${base}:budget`, 'ageHistoryStartedAt', now - 10000);
+        await redis.hset(`${base}:signal:${epoch - 1}`, 'sent', 10, 'ok', 7, 'b4', 7, 'a0', 10);
+        await redis.hset(`${base}:signal:${epoch - 2}`, 'sent', 10, 'ok', 8, 'b4', 8, 'a0', 10);
+        await redis.zadd(`${base}:pending`, (epoch - 2) * 2000 + 30000, 'request');
+        const read = async (windowMs = 2000) =>
+            JSON.parse(
+                (
+                    await RedisCommands.readPressure.execute(
+                        redis,
+                        `${base}:model`,
+                        `${base}:pending`,
+                        `${base}:admission`,
+                        windowMs,
+                        30000,
+                        base,
+                        15000
+                    )
+                )[1]
+            ) as ReplyPressureObservation;
+        const observation = await read();
+        expect(observation.latestOk).toBe(7);
+        expect(observation.ok).toBe(15);
+        expect(Object.values(observation.sentAges!).reduce((a, b) => a + b, 0)).toBe(20);
+        expect(Object.values(observation.pendingAges!)).toEqual([1]);
+        await redis.set(
+            `${base}:model`,
+            JSON.stringify({ rate: 20, guard: { lastCutAt: now - 1000, lastWindow: -1 } })
+        );
+        expect((await read()).pendingAges).toEqual({});
+        expect((await read()).sentAges).toEqual({});
+        expect(Object.values((await read()).allPendingAges!)).toEqual([1]);
+        expect(Object.values((await read()).allSentAges!).reduce((a, b) => a + b, 0)).toBe(20);
+        // A shorter retention window cannot cover thirty-second pending work.
+        expect((await read(100)).sentAges).toBeUndefined();
+        expect((await read(100)).allSentAges).toBeUndefined();
+        // Nor may an upgrade compare untracked, older pending work to new arrivals.
+        await redis.hset(`${base}:budget`, 'ageHistoryStartedAt', now);
+        expect((await read()).sentAges).toBeUndefined();
+    });
     it('starts shared recovery and records a real reply with only the adaptive enable flag', async () => {
         const defaults = new ConfigService({ BOT_ADAPTIVE_ENABLED: 'true' });
         a = new AdaptiveDelivery(redis, defaults, prefix);
@@ -123,7 +170,7 @@ integration('adaptive actual-reply correlation and distributed learning', () => 
         const key = (await redis.zrange(`${base}:pending`, 0, 0))[0];
         const time = await redis.time();
         const now = Number(time[0]) * 1000 + Math.floor(Number(time[1]) / 1000);
-        const marker = JSON.parse((await redis.get(key))!);
+        const marker = JSON.parse((await redis.get(key))!) as { deadline: number };
         marker.deadline = now - 1;
         await redis.set(key, JSON.stringify(marker), 'PX', 60000);
         await redis.zadd(`${base}:pending`, marker.deadline, key);
@@ -196,7 +243,8 @@ integration('adaptive actual-reply correlation and distributed learning', () => 
             await redis.hset(`${base}:signal:${epoch - offset}`, 'sent', 100, 'ok', 100, 'demand', 1, 'b1', 100);
         await Promise.all([a.tick(), b.tick()]);
         const next = JSON.parse((await redis.get(key))!) as AdaptiveModel;
-        expect(next.rate).toBeCloseTo(110);
+        expect(next.rate).toBeCloseTo(108); // Eight additional requests over the one-second feedback horizon.
+        expect(next.recovery?.probeBudget).toBe(8);
         expect(next.errorProbe?.generation).toBe(1);
         expect(next.successes).toBe(0);
     });
@@ -207,7 +255,7 @@ integration('adaptive actual-reply correlation and distributed learning', () => 
         await a.acquire(item);
         const base = a.key(item);
         const key = (await redis.zrange(`${base}:pending`, 0, 0))[0];
-        const marker = JSON.parse((await redis.get(key))!);
+        const marker = JSON.parse((await redis.get(key))!) as { started: number; deadline: number };
         marker.started -= 12000;
         marker.deadline -= 12000;
         await redis.set(key, JSON.stringify(marker), 'PX', 60000);
@@ -224,8 +272,10 @@ integration('adaptive actual-reply correlation and distributed learning', () => 
         expect(model.failures).toBe(0);
     });
     it('commits one shared age-pressure reduction and excludes pre-cut pending work from repeated cuts', async () => {
-        a = new AdaptiveDelivery(redis, guarded(), prefix);
-        b = new AdaptiveDelivery(peer, guarded(), prefix);
+        const c = guarded();
+        c.set('BOT_ADAPTIVE_WINDOW_MS', 1000);
+        a = new AdaptiveDelivery(redis, c, prefix);
+        b = new AdaptiveDelivery(peer, c, prefix);
         const first = data();
         const base = a.key(first);
         for (let i = 0; i < 5; i++) {
@@ -240,20 +290,20 @@ integration('adaptive actual-reply correlation and distributed learning', () => 
         // Place four pending deadlines in the 15-30 second age band, none expired.
         const time = await redis.time();
         const now = Number(time[0]) * 1000 + Math.floor(Number(time[1]) / 1000);
-        const epoch = Math.floor(now / 100);
+        const epoch = Math.floor(now / 1000);
         model.guard!.lastWindow = epoch - 1;
         await redis.set(key, JSON.stringify(model));
         for (const pending of await redis.zrange(`${base}:pending`, 0, 3))
             await redis.zadd(`${base}:pending`, now + 14000, pending);
         for (let offset = 0; offset <= 3; offset++)
-            await redis.hset(`${base}:signal:${epoch - offset}`, 'sent', '10', 'demand', '1');
+            await redis.hset(`${base}:signal:${epoch - offset}`, 'sent', '100', 'demand', '1');
         await Promise.all([a.tick(), b.tick()]);
         let next = JSON.parse((await redis.get(key))!) as AdaptiveModel;
         expect(next.rate).toBe(85);
         expect(next.guard?.retreats).toBe(1);
         expect(await a.acquire(data())).toBeGreaterThan(0);
         expect(next.failures).toBe(0);
-        await sleep(110);
+        await sleep(1100);
         await Promise.all([a.tick(), b.tick()]);
         next = JSON.parse((await redis.get(key))!) as AdaptiveModel;
         expect(next.guard?.agedPending).toBe(0);
@@ -281,7 +331,7 @@ integration('adaptive actual-reply correlation and distributed learning', () => 
         await a.tick();
         const base = a.key(item);
         const cohort = (await redis.zrange(`${base}:cohorts`, 0, 0))[0];
-        const raw = JSON.parse((await redis.get(cohort))!);
+        const raw = JSON.parse((await redis.get(cohort))!) as ReplyObservation & { done: number };
         raw.demand = 1;
         raw.sent = 10;
         raw.done = 10;

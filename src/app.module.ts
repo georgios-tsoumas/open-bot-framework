@@ -15,6 +15,7 @@ import { JwtModule } from '@nestjs/jwt';
 import { RedisModule } from './features/redis/redis.module';
 import { LoggerModule } from 'nestjs-pino';
 import { loggerParams } from './logging';
+import { DashboardModule } from './features/dashboard/dashboard.module';
 
 @Module({
     imports: [
@@ -66,7 +67,8 @@ import { loggerParams } from './logging';
         OpenBotModule,
         OpenBotsecretModule,
         WebChatModule,
-        HealthModule
+        HealthModule,
+        DashboardModule
     ],
     controllers: [],
     providers: []

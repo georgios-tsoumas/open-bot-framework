@@ -1,6 +1,7 @@
 import { AdaptiveModel, RecoveryState, ReplyObservation } from './adaptive-policy';
 import type { ErrorBoundaryOptions } from './error-boundary-policy';
 import type { ReplyPressureObservation } from './reply-pressure-policy';
+import { learnReplyProfile, profileMeanMs } from './reply-age-evidence';
 
 export interface RecoveryOptions extends ErrorBoundaryOptions {
     capacityTtlMs: number;
@@ -47,7 +48,11 @@ export function rememberCapacity(model: AdaptiveModel, o: ReplyObservation, minR
     if (!model.recovery) return model;
     const r = { ...model.recovery };
     const next = { ...model, recovery: r };
-    if (o.window <= r.invalidatedWindow || o.window <= r.proofWindow) return next;
+    if (o.window <= r.invalidatedWindow) return next;
+    // Cohorts are consumed exactly once, but long replies can complete out of
+    // order. Include their timing before the chronological capacity-proof gate.
+    learnReplyProfile(r, o);
+    if (o.window <= r.proofWindow) return next;
     const priorWindow = r.proofWindow;
     r.proofWindow = o.window;
     if (o.failed || o.skipped || o.ok !== o.sent || o.ok < minReplies) {
@@ -81,9 +86,9 @@ export function rememberCapacity(model: AdaptiveModel, o: ReplyObservation, minR
     return next;
 }
 
-/** Fast observations authorize bounded probes, not completed-delivery accounting.
- * At least 80% of this generation must have replied. The remaining requests stay
- * pending, retain their deadlines, and can still fail/back off the shared model. */
+/** Fresh completed-reply windows authorize bounded probes. Probe generations
+ * fence failures, but do not reset statistical evidence after every small step.
+ * Outstanding work across ALL generations consumes the shared exposure budget. */
 export function recoverReplyRate(
     model: AdaptiveModel,
     o: ReplyPressureObservation,
@@ -95,9 +100,10 @@ export function recoverReplyRate(
     const next = { ...model, recovery: r, errorProbe: p };
     r.mode = 'hold';
     if (r.lastWindow >= o.window) return next;
-    if (r.generation !== p.generation || o.window > r.lastWindow + 1) {
+    if (o.window > r.lastWindow + 1) {
         r.healthyWindows = 0;
         r.lastEvidenceOk = 0;
+        r.freshEvidenceReplies = 0;
     }
     r.lastWindow = o.window;
     r.generation = p.generation;
@@ -109,24 +115,28 @@ export function recoverReplyRate(
     const eligible =
         model.guard.growthAllowed &&
         sent >= options.minReplies &&
-        ok >= sent * 0.8 &&
         !(o.generationFailed || o.generationSkipped) &&
         (o.generationStartedAt ?? 0) > 0 &&
-        o.now - o.generationStartedAt! >= Math.max(2 * o.windowMs, 2 * model.guard.medianMs);
+        (o.latestOk !== undefined || o.now - o.generationStartedAt! >= 2 * o.windowMs);
     if (!eligible) {
         r.healthyWindows = 0;
+        r.freshEvidenceReplies = 0;
         r.lastEvidenceOk = ok;
         return next;
     }
-    if (ok - r.lastEvidenceOk < options.minReplies) return next;
+    const freshReplies = o.latestOk ?? Math.max(0, ok - r.lastEvidenceOk);
     r.lastEvidenceOk = ok;
+    if (!freshReplies) return next;
     if (p.settling > 0) {
         p.settling--;
         r.healthyWindows = 0;
+        r.freshEvidenceReplies = 0;
         return next;
     }
     r.healthyWindows++;
-    if (r.healthyWindows < Math.max(2, options.healthyWindows)) return next;
+    r.freshEvidenceReplies = (r.freshEvidenceReplies || 0) + freshReplies;
+    if (r.healthyWindows < Math.max(2, options.healthyWindows) || r.freshEvidenceReplies < options.minReplies)
+        return next;
 
     const verified = freshCapacity(r, o.now);
     const epsilon = Math.max(1e-9, model.rate * 1e-9);
@@ -137,15 +147,25 @@ export function recoverReplyRate(
     } else {
         r.mode = 'explore';
         const nearBoundary = p.boundaryRate && model.rate >= p.boundaryRate * (1 - options.backoffPercent / 100) * 0.95;
-        const step = Math.min(10, nearBoundary ? options.boundaryGrowthPercent : options.growthPercent);
-        // Several partially observed probes cannot compound without limit. Full
-        // successful cohorts must move this anchor before another 25% is exposed.
-        target = Math.min(model.rate * (1 + step / 100), Math.max(r.anchorRate, verified) * 1.25);
+        const step = Math.min(25, nearBoundary ? options.boundaryGrowthPercent : options.growthPercent);
+        target = model.rate * (1 + step / 100);
     }
+    const meanSeconds = Math.max(0.25, profileMeanMs(r, model.guard.medianMs || 1000) / 1000);
+    const horizon = Math.max(o.windowMs / 1000, meanSeconds);
+    // Only demonstrated work supplies a baseline; a large configured allowance
+    // is not proof of capacity. Old in-flight probes remain in o.pending.
+    const baseline = verified || Math.min(model.rate, model.guard.sentRps);
+    const budget = Math.max(8, baseline * meanSeconds * 0.25);
+    const exposure = Math.max(0, o.pending - baseline * meanSeconds);
+    r.probeBudget = budget;
+    r.probeExposure = exposure;
+    r.feedbackHorizonMs = horizon * 1000;
+    target = Math.min(target, model.rate + Math.max(0, budget - exposure) / horizon);
     r.healthyWindows = 0;
-    if (target <= model.rate + epsilon) {
+    r.freshEvidenceReplies = 0;
+    if (target - model.rate < Math.max(0.1, model.rate * 0.02, epsilon)) {
         r.mode = 'hold';
-        next.reason = 'awaiting-complete-capacity-evidence';
+        next.reason = 'probe-exposure-budget-hold';
         return next;
     }
     next.rate = target;
