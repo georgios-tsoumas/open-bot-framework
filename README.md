@@ -58,7 +58,7 @@ Bots and chat front ends built for Microsoft Bot Framework expect two HTTP surfa
 - **Kafka dispatch with per-conversation FIFO**: activities are keyed by conversation ID; a bounded scheduler keeps one in-flight send per conversation while different conversations run concurrently.
 - **Ordered at-least-once retries** for `429`, `5xx` and transient network failures, with jittered exponential backoff and `Retry-After` support.
 - **Shared backpressure**: optional per-endpoint rate and burst budget shared across all worker replicas, plus a shared cooldown after bot `429`/`503`.
-- **Experimental adaptive delivery** (opt-in): learns a per-bot sending rate from actual reply delay and failure rate, with optional elastic worker slots.
+- **Experimental adaptive delivery** (opt-in): learns a per-bot sending rate from actual reply delay and failure rate. Enabling it includes reply-pressure protection and bounded recovery toward recently proven capacity, with optional elastic worker slots.
 - **Horizontally scalable gateways**: replies are stored in Redis streams and fanned out by pub/sub, so any replica can receive a bot callback and any gateway can hold the client's socket. Reconnecting clients replay what they missed.
 - **Admin UI** (React + Vite) served by the API, plus an admin REST API protected by a bcrypt-hashed admin password and JWT.
 - **Attachments** stored in any S3-compatible object store.
@@ -124,7 +124,7 @@ flowchart LR
 4. **Acknowledgement contract.** The worker POSTs the activity to the bot. When the bot returns 2xx, the worker stores a terminal receipt and publishes a completion notification; the waiting API request returns `200 {"id": "..."}` and the user's message is echoed to the stream. Bot errors, timeouts and unconfirmed deliveries return `502 {"error": {"code": "BotError", ...}}`. Queue admission alone never produces a success. See [Kafka dispatch](docs/obf-v2-kafka.md#direct-line-contract).
 5. **Retries.** `429`, `5xx` and transient transport failures are retried in order with equal-jitter exponential backoff, within the original send deadline. Delivery is at-least-once, so a bot can see duplicates; the activity ID is sent as an `Idempotency-Key` header on every attempt. See [ordered delivery retries](docs/obf-delivery-retries.md).
 6. **Backpressure.** An optional token bucket per bot endpoint is shared by all workers through Redis, and bot `429`/`503` responses trigger a shared cooldown. See [dispatch backpressure](docs/obf-dispatch-backpressure.md).
-7. **Adaptive admission (experimental).** When `BOT_ADAPTIVE_ENABLED=true`, OBF probes and learns a per-connection sending rate from actual reply delay and failure fraction, and grants waiting requests FIFO admission tickets across workers. See [adaptive bot delivery](docs/adaptive-bot-delivery.md).
+7. **Adaptive admission (experimental).** When `BOT_ADAPTIVE_ENABLED=true`, OBF probes and learns a per-connection sending rate from actual reply delay and failure fraction, and grants waiting requests FIFO admission tickets across workers. Reply-pressure protection and recovery are included automatically: recently demonstrated capacity survives quiet traffic, while pending LLM replies keep their original deadlines and are never assumed successful. See [adaptive bot delivery](docs/adaptive-bot-delivery.md) and [recovery behavior and measurements](docs/careful-adaptive-delivery.md).
 8. **Reply.** The bot authenticates with client credentials and posts its reply to the `serviceUrl` it received (`DIRECTLINE_HOST`). The API stores it in a retained Redis stream and publishes it on the conversation channel.
 9. **Stream and replay.** The gateway holding the client's socket forwards the reply. Reconnecting clients send their last watermark and receive everything after it, from any gateway replica. See [multi-instance delivery](docs/multi-instance.md).
 
@@ -512,11 +512,17 @@ Rate-limit counters live in Redis, so limits hold across replicas.
 | `BOT_ADAPTIVE_ENABLED` | `false` | Enables learned per-connection rate control. Replaces the static rate cap when on. |
 | `BOT_ADAPTIVE_STRATEGY` | `errors` | `errors` (error-boundary discovery) or `latency` (previous latency-retreat policy). |
 | `BOT_ADAPTIVE_INITIAL_RATE` | `8` | Starting probe rate per bot connection. |
+| `BOT_ADAPTIVE_GUARD_ENABLED` | `true` | Includes reply-pressure protection and recovery in adaptive `errors` mode. Set `false` for the previous error-only policy. |
+| `BOT_ADAPTIVE_SLOW_REPLY_GRACE_MS` | `15000` | Age warning for pending replies; does not classify them as failures. |
+| `BOT_ADAPTIVE_REPLY_TIMEOUT_MS` | `30000` | Deadline for a missing actual bot reply. |
+| `BOT_ADAPTIVE_CAPACITY_TTL_MS` | `300000` | Lifetime of recently demonstrated capacity; quiet traffic cannot renew it. |
 | `DISPATCH_ELASTIC_ENABLED` | `false` | Elastic worker slots between `DISPATCH_CONCURRENCY` and `DISPATCH_MAX_CONCURRENCY`. |
 | `DISPATCH_MAX_CONCURRENCY` | `max(DISPATCH_CONCURRENCY, 64)` | Upper bound for elastic slots. |
 | `DISPATCH_WORKER_RSS_LIMIT_MB` | `256` | Worker memory pressure threshold for elastic scaling. |
 
-The remaining `BOT_ADAPTIVE_*` tuning variables are listed in [`.env.example`](.env.example) and explained in [docs/adaptive-bot-delivery.md](docs/adaptive-bot-delivery.md).
+Set only `BOT_ADAPTIVE_ENABLED=true` to activate adaptive delivery with these code defaults; additional adaptive environment variables are optional overrides. Exploration steps are at most 10%, recovery toward recently proven capacity at most 25%, and both require healthy evidence. The 15-second warning grace accommodates the tested 10–12 second replies without shortening their 30-second deadline. Elastic worker slots remain a separate opt-in.
+
+The remaining `BOT_ADAPTIVE_*` tuning variables are listed in [`.env.example`](.env.example) and explained in [docs/adaptive-bot-delivery.md](docs/adaptive-bot-delivery.md). See [measured recovery gains and tradeoffs](docs/careful-adaptive-delivery.md#recovery-verification-on-2026-12-10), including the slower all-LLM initial ramp and remaining first-burst losses.
 
 </details>
 
@@ -636,6 +642,7 @@ Use disposable Redis and Kafka instances; the harness creates and deletes its ow
 | [obf-delivery-retries.md](docs/obf-delivery-retries.md) | Ordered at-least-once retry policy and its settings. |
 | [obf-dispatch-backpressure.md](docs/obf-dispatch-backpressure.md) | Shared per-endpoint rate limits, `429`/`503` cooldowns and faster acknowledgements. |
 | [adaptive-bot-delivery.md](docs/adaptive-bot-delivery.md) | Experimental learned per-connection rate control, FIFO admission and elastic workers. |
+| [careful-adaptive-delivery.md](docs/careful-adaptive-delivery.md) | Default reply-pressure protection, recovery, legitimate LLM delays and measured tradeoffs. |
 | [multi-instance.md](docs/multi-instance.md) | Cross-replica delivery, activity IDs, watermarks, replay rules and gateway socket limits. |
 | [dummy-responses.md](docs/dummy-responses.md) | The testing-only void endpoint and dummy bot replies. |
 | [security-maintenance.md](docs/security-maintenance.md) | Dependency auditing, Dependabot, runtime upgrade notes and temporary overrides. |

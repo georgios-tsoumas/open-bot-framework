@@ -59,6 +59,21 @@ integration('adaptive actual-reply correlation and distributed learning', () => 
         c.set('BOT_ADAPTIVE_REPLY_TIMEOUT_MS', '30000');
         return c;
     };
+    it('starts shared recovery and records a real reply with only the adaptive enable flag', async () => {
+        const defaults = new ConfigService({ BOT_ADAPTIVE_ENABLED: 'true' });
+        a = new AdaptiveDelivery(redis, defaults, prefix);
+        b = new AdaptiveDelivery(peer, defaults, prefix);
+        const item = data();
+        expect(await a.acquire(item)).toBe(0);
+        await a.tick();
+        await reply(item);
+        const base = a.key(item);
+        const model = JSON.parse((await redis.get(`${base}:model`))!) as AdaptiveModel;
+        expect(model.guard).toBeDefined();
+        expect(model.recovery?.capacityTtlMs).toBe(300000);
+        expect(await redis.hget(`${base}:generation:0`, 'ok')).toBe('1');
+        expect(await redis.zcard(`${base}:pending`)).toBe(0);
+    });
     it('records actual replies once with bounded signal keys, excluding typing and replay', async () => {
         a = new AdaptiveDelivery(redis, guarded(), prefix);
         b = new AdaptiveDelivery(peer, guarded(), prefix);

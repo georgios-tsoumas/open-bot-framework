@@ -1,9 +1,10 @@
 # Reply-pressure protection and legitimate LLM delays
 
-**Status: opt-in local experiment.** The recovery revision improves mixed-load
+**Status: included when adaptive delivery is enabled.** The recovery revision improves mixed-load
 throughput and waiting in the completed comparisons below, but does not remove
-first-burst loss or improve every phase. The guard defaults off; review the
-measured results before enabling it. No deployment was performed.
+first-burst loss or improve every phase. Set only `BOT_ADAPTIVE_ENABLED=true`;
+the guard and recovery use code defaults without additional environment variables.
+The experiments below were isolated; no production traffic was used for them.
 
 The error-based controller retains actual-reply correlation, per-connection
 learned surfaces and failure backoff. An additional guard holds upward probes
@@ -50,7 +51,7 @@ another increase.
 
 ## Recovery revision
 
-The opt-in guard keeps a per-connection record of fully demonstrated capacity,
+The guard keeps a per-connection record of fully demonstrated capacity,
 including its reply latency. Two complete successful cohorts at comparable
 actual sending rates establish this record; unused configured allowance does
 not. Lower quiet traffic cannot renew its age or erase a fresh higher rate.
@@ -95,9 +96,11 @@ BOT_ADAPTIVE_SLOW_REPLY_GRACE_MS=15000
 BOT_ADAPTIVE_REPLY_TIMEOUT_MS=30000
 ```
 
-The guard defaults off. Explicitly enable it within adaptive `errors` mode to
-use this experiment. Set its switch to false to restore the previous error-only
-policy; all replicas should share settings and code version.
+Only `BOT_ADAPTIVE_ENABLED=true` is required. The other values above are optional
+overrides of code defaults; the default strategy is `errors`. Set
+`BOT_ADAPTIVE_GUARD_ENABLED=false` to restore the previous error-only policy, or
+`BOT_ADAPTIVE_ENABLED=false` to disable adaptive delivery entirely. Explicit
+overrides are honored; all replicas should share settings and code version.
 The grace should exceed legitimate reply duration with margin and be below the
 reply deadline to provide an early age warning. It is not a request timeout.
 No database migration, new Redis connection or new infrastructure is required.
@@ -171,7 +174,7 @@ was bought partly with more admission waiting, not universally better latency.
 The sudden-overload repeats also demonstrate that first-burst protection is not
 consistent: 7 and 70 missing replies are improvements over the earlier 170,
 not elimination of the failure mode. Recovery after quiet traffic and protection
-before enough observations arrive still need work. The guard remains opt-in.
+before enough observations arrive still need work. At that stage the guard was opt-in.
 
 Final mixed-load phases (each 50 seconds):
 
@@ -286,7 +289,8 @@ Final allowances were 10.648/s and 8.8/s respectively. Waiting for 80% of a prob
 generation to resolve makes the first minute more conservative when *every*
 reply takes 10-12 seconds: 6.0% fewer replies in this control. This revision
 therefore improves the tested mixed-workload recovery, not every workload's
-initial ramp. The guard remains opt-in rather than being enabled by default.
+initial ramp. These tradeoffs remain relevant when enabling adaptive delivery;
+the guard now activates with the existing adaptive enable flag.
 
 The Linux sudden-overload control delivered 2,487 replies and intentionally
 dropped 32; all 32 reached the real timeout failure counter exactly once, with

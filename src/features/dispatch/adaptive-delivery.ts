@@ -117,9 +117,9 @@ export class AdaptiveDelivery {
             minReplies: integer(config, 'BOT_ADAPTIVE_MIN_REPLIES', 8, 1, 100000),
             settlingWindows: integer(config, 'BOT_ADAPTIVE_SETTLING_WINDOWS', 2, 0, 100)
         };
-        const guard = String(config.get('BOT_ADAPTIVE_GUARD_ENABLED') ?? 'false');
+        const guard = String(config.get('BOT_ADAPTIVE_GUARD_ENABLED') ?? 'true');
         if (guard !== 'true' && guard !== 'false') throw new Error('Invalid BOT_ADAPTIVE_GUARD_ENABLED');
-        this.guardEnabled = this.strategy === 'errors' && guard === 'true';
+        this.guardEnabled = this.enabled && this.strategy === 'errors' && guard === 'true';
         this.slowReplyGraceMs = integer(config, 'BOT_ADAPTIVE_SLOW_REPLY_GRACE_MS', 15000, 1000, 300000);
         this.capacityTtlMs = integer(config, 'BOT_ADAPTIVE_CAPACITY_TTL_MS', 300000, 1000, 86400000);
         this.initialRate = integer(config, 'BOT_ADAPTIVE_INITIAL_RATE', 8, 1, 100000);

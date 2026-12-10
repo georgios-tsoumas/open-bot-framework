@@ -199,8 +199,8 @@ first-overload protection and unverified capacity after the final probe.
 ## Subsequent guard experiment
 
 The results above describe the original error-only controller. The adaptive test harness
-also enables the opt-in reply-pressure guard by default. Runtime deployments
-keep the guard disabled unless explicitly enabled. To reproduce the
+also enables the reply-pressure guard by default. Runtime deployments include
+the guard when `BOT_ADAPTIVE_ENABLED=true`, without another flag. To reproduce the
 error-only policy on the current build, set `TEST_ADAPTIVE_GUARD_ENABLED=false`.
 See `careful-adaptive-delivery.md` for mixed legitimate LLM delays, the additional
 controls and the separate before/after results. The overload thresholds above

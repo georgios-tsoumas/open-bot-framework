@@ -8,6 +8,22 @@ This opt-in experiment implements a two-input learned response surface: actual b
 `BOT_ADAPTIVE_STRATEGY=latency` preserves the previous 5% probing / early latency-retreat
 algorithm for comparison and rollback. Adaptive delivery itself remains opt-in.
 
+Setting only `BOT_ADAPTIVE_ENABLED=true` includes reply-pressure protection and
+bounded recovery automatically. No other adaptive environment variables are
+required. Defaults are 8 requests/s initially, 2-second observation windows,
+15-second slow-reply grace, a 30-second actual-reply deadline and five minutes of
+confidence in recently proven capacity. The guard preserves healthy capacity
+through quiet periods, permits bounded probes from fresh replies without calling
+pending work successful, and keeps completed learning from waiting behind an
+unrelated slow LLM reply. See [recovery behavior and measurements](careful-adaptive-delivery.md).
+
+The error-only discovery description below applies when
+`BOT_ADAPTIVE_GUARD_ENABLED=false`. With the default guard, exploration is at most
+10% and recovery toward recently proven capacity at most 25%, with at least two
+healthy observation windows. Broad delay or aged-pending pressure can hold or
+reduce admission before a reply is classified as failed. Smaller configured
+growth limits still apply. Elastic worker slots remain a separate opt-in.
+
 The **probe discovers** capacity; the **surface learns** a separate operating
 recommendation per bot connection. Completed, demand-backed probes train the mapping
 from actual reply delay and failure fraction to observed supported rates. The model
