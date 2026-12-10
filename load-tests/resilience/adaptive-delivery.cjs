@@ -350,6 +350,13 @@ async function scenario(name, options, output) {
                         first = true;
                     }
                     if (Date.now() >= end) break;
+                    // Opening a conversation can cross a phase boundary. Recheck
+                    // the permitted user set after that asynchronous setup.
+                    if (
+                        options.loadPhases &&
+                        index >= (phaseAt(options.loadPhases, (Date.now() - start) / 1000)?.users ?? 0)
+                    )
+                        continue;
                     const firstInConversation = first;
                     const begin = Date.now();
                     const response = await fetch(`${api.url}/v3/directline/conversations/${client.conv}/activities`, {

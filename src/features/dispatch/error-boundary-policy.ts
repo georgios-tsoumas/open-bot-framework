@@ -1,5 +1,6 @@
 import { surfaceRecommendation } from './reply-surface';
 import { AdaptiveModel, ErrorProbeState, ReplyObservation } from './adaptive-policy';
+import { rememberCapacity } from './reply-recovery-policy';
 
 export interface ErrorBoundaryOptions {
     growthPercent: number;
@@ -30,7 +31,8 @@ export const initialErrorProbe = (): ErrorProbeState => ({
 /** Error-boundary policy: classified failures train the reply surface.
  * When enabled, the shared reply-pressure guard also gates healthy probes.
  * Explicit failures also lower the shared rate immediately in the Redis finish script.
- * Complete cohorts remain authoritative for counts and evidence used to increase it.
+ * Complete cohorts remain authoritative for counts and proven capacity. The
+ * optional recovery policy also permits bounded probes from partial observations.
  */
 export function learnErrorBoundary(
     model: AdaptiveModel,
@@ -49,7 +51,7 @@ export function learnErrorBoundary(
     const applied = observation.allowanceSum / Math.max(1, observation.sent);
     const achieved = (observation.sent * 1000) / observation.windowMs;
     const current = observation.window > probe.changedWindow && Math.abs(applied / model.rate - 1) <= 0.02;
-    next.lastWindow = observation.window;
+    next.lastWindow = Math.max(model.lastWindow, observation.window);
     next.successes += observation.ok;
     next.failures += observation.failed;
     next.skipped += observation.skipped;
@@ -98,7 +100,10 @@ export function learnErrorBoundary(
         reset();
         next.reason = observation.skipped ? 'incomplete-correlation-hold' : 'no-classified-outcomes';
     } else if (current) {
-        if (model.guard && !model.guard.growthAllowed) {
+        if (model.recovery) {
+            reset();
+            next.reason = 'completed-reply-evidence';
+        } else if (model.guard && !model.guard.growthAllowed) {
             reset();
             next.reason = 'reply-pressure-hold';
         } else if (probe.settling > 0) {
@@ -152,6 +157,18 @@ export function learnErrorBoundary(
             warningWindows: 0,
             unusedWindows: 0
         };
+        if (model.recovery)
+            next.recovery = {
+                ...model.recovery,
+                verifiedRate: Math.min(model.recovery.verifiedRate, target),
+                verifiedReplyMs: 0,
+                anchorRate: Math.min(model.recovery.anchorRate, target),
+                invalidatedWindow: observation.observedWindow ?? observation.window,
+                healthyWindows: 0,
+                candidateWindows: 0,
+                lastEvidenceOk: 0,
+                mode: 'hold'
+            };
     }
     if (target !== model.rate) {
         probe.generation++;
@@ -167,7 +184,7 @@ export function learnErrorBoundary(
         const qualified =
             failure > 0
                 ? n >= options.minReplies
-                : current &&
+                : (model.recovery ? observation.window > model.recovery.invalidatedWindow : current) &&
                   (!model.guard || model.guard.growthAllowed) &&
                   !observation.skipped &&
                   achieved >= applied * 0.75 &&
@@ -195,5 +212,5 @@ export function learnErrorBoundary(
             next.operatingRate = surfaceRecommendation(next.cells, delay, failure, options.minReplies);
         if (failure && next.operatingRate !== undefined) next.operatingRate = Math.min(next.operatingRate, next.rate);
     }
-    return next;
+    return rememberCapacity(next, observation, options.minReplies);
 }

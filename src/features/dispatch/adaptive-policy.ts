@@ -58,6 +58,7 @@ export interface ReplyGuardState {
     revalidations: number;
 }
 export interface AdaptiveModel {
+    recovery?: RecoveryState;
     guard?: ReplyGuardState;
     errorProbe?: ErrorProbeState;
     operatingRate?: number;
@@ -76,7 +77,28 @@ export interface AdaptiveModel {
     probeCredit?: number;
     probe?: ProbeState;
 }
+export interface RecoveryState {
+    capacityTtlMs: number;
+    verifiedRate: number;
+    verifiedAt: number;
+    verifiedReplyMs: number;
+    invalidatedWindow: number;
+    proofWindow: number;
+    candidateRate: number;
+    candidateReplyMs: number;
+    candidateWindows: number;
+    anchorRate: number;
+    generation: number;
+    healthyWindows: number;
+    lastEvidenceOk: number;
+    lastWindow: number;
+    mode: 'hold' | 'recover' | 'explore';
+    observedSent: number;
+    observedOk: number;
+    unresolved: number;
+}
 export interface ReplyObservation {
+    latencyBins?: Record<string, number>;
     sent: number;
     ok: number;
     failed: number;

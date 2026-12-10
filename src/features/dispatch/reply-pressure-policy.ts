@@ -1,5 +1,12 @@
 import { AdaptiveModel, ReplyGuardState } from './adaptive-policy';
 import { initialErrorProbe } from './error-boundary-policy';
+import {
+    freshCapacity,
+    initialRecovery,
+    recoverReplyRate,
+    RecoveryOptions,
+    replyMedian
+} from './reply-recovery-policy';
 export interface ReplyPressureObservation {
     window: number;
     now: number;
@@ -12,8 +19,17 @@ export interface ReplyPressureObservation {
     waiting: number;
     pending: number;
     agedPending: number;
+    generationSent?: number;
+    generationOk?: number;
+    generationFailed?: number;
+    generationSkipped?: number;
+    generationStartedAt?: number;
 }
-export function guardReplyPressure(model: AdaptiveModel, o: ReplyPressureObservation): AdaptiveModel {
+export function guardReplyPressure(
+    model: AdaptiveModel,
+    o: ReplyPressureObservation,
+    options?: RecoveryOptions
+): AdaptiveModel {
     if (model.guard && o.window <= model.guard.lastWindow) return model;
     const prior = model.guard;
     const g: ReplyGuardState = prior
@@ -43,28 +59,34 @@ export function guardReplyPressure(model: AdaptiveModel, o: ReplyPressureObserva
     g.sentRps = (o.sent * 1000) / (3 * o.windowMs);
     g.pending = o.pending;
     g.agedPending = o.agedPending;
-    let count = 0,
-        median = 0;
-    for (const [bucket, n] of Object.entries(o.bins).sort((a, b) => Number(a[0]) - Number(b[0]))) {
-        count += n;
-        if (count >= o.ok / 2) {
-            median = Number(bucket) * 250;
-            break;
-        }
-    }
+    const median = replyMedian(o.bins, o.ok);
     g.medianMs = median;
     const next: AdaptiveModel = { ...model, guard: g };
+    if (options) {
+        next.errorProbe = { ...(model.errorProbe || initialErrorProbe()) };
+        next.recovery = model.recovery
+            ? { ...model.recovery }
+            : initialRecovery(model.rate, next.errorProbe.generation, options.capacityTtlMs);
+        next.recovery.capacityTtlMs = options.capacityTtlMs;
+        next.recovery.mode = 'hold';
+    }
     const sufficient = o.ok >= 8 && median > 0;
     if (sufficient && !g.referenceMs) {
         g.referenceMs = median;
         g.referenceRps = g.sentRps;
     }
-    const broadDelay = sufficient && median >= g.referenceMs * 1.5 && median - g.referenceMs >= 250;
+    const verified = freshCapacity(next.recovery, o.now);
+    // Returning to a demonstrated rate may naturally be slower than quiet traffic.
+    // Compare against the latency measured at that rate, while that proof is fresh.
+    const provenDelay =
+        verified && g.sentRps <= verified * 1.1 && o.currentRps <= verified * 1.1 ? next.recovery!.verifiedReplyMs : 0;
+    const referenceMs = Math.max(g.referenceMs, provenDelay || 0);
+    const broadDelay = sufficient && median >= referenceMs * 1.5 && median - referenceMs >= 250;
     const growingTraffic = g.sentRps > g.referenceRps * 1.15;
     const oldPending = o.agedPending >= 4 && o.agedPending >= o.pending * 0.25;
     // Slow requests are not failures. Age only holds/reduces admission, after a
     // separate grace period; the original reply deadline remains authoritative.
-    const pressure = (broadDelay && growingTraffic) || oldPending;
+    const pressure = (broadDelay && (growingTraffic || (verified > 0 && g.sentRps >= verified * 0.75))) || oldPending;
     // A bot can slow closed-loop clients before the admission queue fills.
     // Compare with actual recent traffic, not an unused configured allowance.
     const feeding = o.waiting > 0 || (o.sent >= 8 && o.currentRps >= g.sentRps * 0.6);
@@ -95,16 +117,16 @@ export function guardReplyPressure(model: AdaptiveModel, o: ReplyPressureObserva
     if (g.warningWindows >= 2) {
         target = Math.max(0.1, Math.min(model.rate * 0.85, g.sentRps * 0.9));
         reason = oldPending ? 'reply-age-pressure-retreat' : 'broad-reply-delay-retreat';
-        g.retreats++;
     } else if (g.unusedWindows >= 3) {
         // Revalidate an UNUSED allowance, not a learned permanent capacity cap.
-        target = Math.min(model.rate, Math.max(0.1, g.sentRps * 1.35));
+        target = Math.min(model.rate, Math.max(0.1, g.sentRps * 1.35, freshCapacity(next.recovery, o.now)));
         reason = 'revalidating-unused-allowance';
         if (target < model.rate) g.revalidations++;
     }
     if (target < model.rate) {
         const p = { ...(model.errorProbe || initialErrorProbe()) };
         if (g.warningWindows >= 2) {
+            g.retreats++;
             p.lastLossGeneration = Math.max(p.lastLossGeneration, p.generation);
             // Drain the prior burst before admitting the new generation, just as
             // explicit failures do. Otherwise old pressure contaminates its evidence.
@@ -115,12 +137,26 @@ export function guardReplyPressure(model: AdaptiveModel, o: ReplyPressureObserva
         p.healthyWindows = 0;
         p.messages = 0;
         p.lastHealthyWindow = undefined;
-        p.settling = Math.max(p.settling, 2);
+        p.settling = options && g.warningWindows < 2 ? 0 : Math.max(p.settling, 2);
         next.errorProbe = p;
         next.rate = target;
         next.reason = reason;
         g.lastCutAt = o.now;
-        g.holdUntil = o.now + Math.max(6000, o.windowMs * 3);
+        g.holdUntil = o.now + (options && g.warningWindows < 2 ? o.windowMs : Math.max(6000, o.windowMs * 3));
+        if (next.recovery) {
+            const r = next.recovery;
+            r.anchorRate = Math.min(r.anchorRate, target);
+            r.generation = p.generation;
+            r.healthyWindows = 0;
+            r.lastEvidenceOk = 0;
+            r.lastWindow = o.window;
+            if (g.warningWindows >= 2) {
+                r.verifiedRate = Math.min(r.verifiedRate, target);
+                r.verifiedReplyMs = 0;
+                r.invalidatedWindow = o.window;
+                r.candidateWindows = 0;
+            }
+        }
         g.growthAllowed = false;
         g.warningWindows = 0;
         g.unusedWindows = 0;
@@ -128,9 +164,10 @@ export function guardReplyPressure(model: AdaptiveModel, o: ReplyPressureObserva
         // samples and old pending requests cannot cascade cuts by themselves.
         g.referenceMs = median || g.referenceMs;
         g.referenceRps = target;
+        return next;
     } else if (sufficient && !pressure && !g.growthAllowed && o.sent >= 8 && o.currentRps > 0) {
         g.referenceMs = g.referenceMs * 0.9 + median * 0.1;
         g.referenceRps = g.referenceRps * 0.9 + g.sentRps * 0.1;
     }
-    return next;
+    return options ? recoverReplyRate(next, o, options) : next;
 }

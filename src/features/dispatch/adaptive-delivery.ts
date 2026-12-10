@@ -19,7 +19,12 @@ local function finish(marker,key,outcome,latency)
   local raw=redis.call('GET',marker.cohort)
   if raw then
     local c=cjson.decode(raw); c.done=c.done+1
-    if outcome=='ok' then c.ok=c.ok+1; c.latencySum=c.latencySum+latency
+    if outcome=='ok' then
+      c.ok=c.ok+1; c.latencySum=c.latencySum+latency
+      if marker.guard then
+        c.latencyBins=c.latencyBins or {}; local bin=tostring(math.max(1,math.min(128,math.ceil(latency/250))))
+        c.latencyBins[bin]=(c.latencyBins[bin] or 0)+1
+      end
     elseif outcome=='skipped' then c.skipped=c.skipped+1
     else c.failed=c.failed+1 end
     redis.call('SET',marker.cohort,cjson.encode(c),'PX',marker.ttl)
@@ -30,6 +35,10 @@ local function finish(marker,key,outcome,latency)
     redis.call('HINCRBY',sk,'ok',1)
     redis.call('HINCRBY',sk,'b'..math.max(1,math.min(128,math.ceil(latency/250))),1)
     redis.call('PEXPIRE',sk,marker.windowMs*32)
+  end
+  if marker.generationKey then
+    redis.call('HINCRBY',marker.generationKey,outcome,1)
+    redis.call('PEXPIRE',marker.generationKey,marker.signalTtl)
   end
   if outcome=='failed' and marker.lossBackoff then
     local rawModel=redis.call('GET',marker.base..':model')
@@ -47,6 +56,12 @@ local function finish(marker,key,outcome,latency)
           if model.guard then
             model.guard.lastCutAt=now; model.guard.holdUntil=now+math.max(6000,marker.windowMs*3)
             model.guard.warningWindows=0; model.guard.unusedWindows=0; model.guard.growthAllowed=false
+          end
+          if model.recovery then
+            local r=model.recovery
+            r.verifiedRate=math.min(r.verifiedRate,target); r.anchorRate=math.min(r.anchorRate,target)
+            r.verifiedReplyMs=0
+            r.invalidatedWindow=p.changedWindow; r.candidateWindows=0; r.healthyWindows=0; r.lastEvidenceOk=0; r.mode='hold'
           end
           redis.call('SET',marker.base..':model',cjson.encode(model),'PX',marker.ttl)
         end
@@ -74,6 +89,7 @@ export class AdaptiveDelivery {
     readonly errorOptions: ErrorBoundaryOptions;
     readonly guardEnabled: boolean;
     readonly slowReplyGraceMs: number;
+    readonly capacityTtlMs: number;
     readonly initialRate: number;
     readonly windowMs: number;
     readonly replyTimeoutMs: number;
@@ -105,6 +121,7 @@ export class AdaptiveDelivery {
         if (guard !== 'true' && guard !== 'false') throw new Error('Invalid BOT_ADAPTIVE_GUARD_ENABLED');
         this.guardEnabled = this.strategy === 'errors' && guard === 'true';
         this.slowReplyGraceMs = integer(config, 'BOT_ADAPTIVE_SLOW_REPLY_GRACE_MS', 15000, 1000, 300000);
+        this.capacityTtlMs = integer(config, 'BOT_ADAPTIVE_CAPACITY_TTL_MS', 300000, 1000, 86400000);
         this.initialRate = integer(config, 'BOT_ADAPTIVE_INITIAL_RATE', 8, 1, 100000);
         this.windowMs = integer(config, 'BOT_ADAPTIVE_WINDOW_MS', 2000, 100, 60000);
         this.replyTimeoutMs = integer(config, 'BOT_ADAPTIVE_REPLY_TIMEOUT_MS', 30000, 100, 300000);
@@ -214,6 +231,13 @@ export class AdaptiveDelivery {
           end
           local marker={base=ARGV[2],activity=ARGV[6],started=now,deadline=now+tonumber(ARGV[4]),baseline=baseline,cohort=cohort,correlation=KEYS[4],ttl=tonumber(ARGV[5]),ambiguous=ambiguous,retried=ARGV[8]=='true',window=epoch,allowance=model.rate,generation=model.errorProbe and model.errorProbe.generation or 0,windowMs=tonumber(ARGV[3]),settlingWindows=tonumber(ARGV[10])}
           marker.guard=ARGV[13]=='true'
+          if marker.guard then
+            marker.generationKey=ARGV[2]..':generation:'..marker.generation
+            marker.signalTtl=math.max(tonumber(ARGV[3])*32,tonumber(ARGV[4])*2)
+            redis.call('HINCRBY',marker.generationKey,'sent',1)
+            redis.call('HSETNX',marker.generationKey,'started',now)
+            redis.call('PEXPIRE',marker.generationKey,marker.signalTtl)
+          end
           if tonumber(ARGV[9])>0 then marker.lossBackoff=tonumber(ARGV[9]) end
           redis.call('SET',KEYS[3],cjson.encode(marker),'PX',ARGV[5])
           redis.call('HSET',KEYS[4],ARGV[6],KEYS[3]); redis.call('PEXPIRE',KEYS[4],ARGV[5])
@@ -314,17 +338,32 @@ export class AdaptiveDelivery {
                         else redis.call('ZREM',KEYS[2],key) end
                       end
                       local model=redis.call('GET',KEYS[1]); if not model then return {} end
-                      local heads=redis.call('ZRANGE',KEYS[3],0,0)
-                      if #heads==0 then return {model} end
-                      local raw=redis.call('GET',heads[1]); if not raw then redis.call('ZREM',KEYS[3],heads[1]); return {model} end
-                      local c=cjson.decode(raw)
-                      if c.window>=math.floor(now/tonumber(ARGV[1])) or c.done<c.sent then return {model} end
-                      return {model,heads[1],raw,tostring(math.floor(now/tonumber(ARGV[1])))}`,
-                        3,
+                      local count=redis.call('ZCARD',KEYS[3]); if count==0 then return {model} end
+                      local first=0; local last=0
+                      if ARGV[2]=='true' then
+                        first=(redis.call('HINCRBY',KEYS[4],'cohortScan',64)-64)%count
+                        last=math.min(count-1,first+63); redis.call('PEXPIRE',KEYS[4],ARGV[3])
+                      end
+                      local heads=redis.call('ZRANGE',KEYS[3],first,last)
+                      for _,head in ipairs(heads) do
+                        local raw=redis.call('GET',head)
+                        if not raw then redis.call('ZREM',KEYS[3],head)
+                        else
+                          local c=cjson.decode(raw)
+                          if c.window<math.floor(now/tonumber(ARGV[1])) and c.done==c.sent then
+                            return {model,head,raw,tostring(math.floor(now/tonumber(ARGV[1])))}
+                          end
+                        end
+                      end
+                      return {model}`,
+                        4,
                         `${base}:model`,
                         `${base}:pending`,
                         `${base}:cohorts`,
-                        this.windowMs
+                        `${base}:budget`,
+                        this.windowMs,
+                        String(this.guardEnabled),
+                        this.retentionMs
                     )) as string[];
                     if (!result.length) break;
                     const model = JSON.parse(result[0]) as AdaptiveModel;
@@ -337,7 +376,7 @@ export class AdaptiveDelivery {
                     const next =
                         this.strategy === 'errors'
                             ? learnErrorBoundary(
-                                  this.guardEnabled ? model : { ...model, guard: undefined },
+                                  this.guardEnabled ? model : { ...model, guard: undefined, recovery: undefined },
                                   observation,
                                   this.errorOptions
                               )
@@ -387,6 +426,11 @@ export class AdaptiveDelivery {
           o.waiting=redis.call('ZCARD',KEYS[3]); o.pending=redis.call('ZCARD',KEYS[2])
           local lastCut=model.guard and model.guard.lastCutAt or 0
           o.agedPending=redis.call('ZCOUNT',KEYS[2],'('..(lastCut+tonumber(ARGV[2])),now+tonumber(ARGV[2])-tonumber(ARGV[4]))
+          local generation=model.errorProbe and model.errorProbe.generation or 0
+          local values=redis.call('HMGET',ARGV[3]..':generation:'..generation,'sent','ok','failed','skipped','started')
+          o.generationSent=tonumber(values[1]) or 0; o.generationOk=tonumber(values[2]) or 0
+          o.generationFailed=tonumber(values[3]) or 0; o.generationSkipped=tonumber(values[4]) or 0
+          o.generationStartedAt=tonumber(values[5]) or 0
           return {raw,cjson.encode(o)}`,
             3,
             `${base}:model`,
@@ -400,7 +444,10 @@ export class AdaptiveDelivery {
         if (result.length !== 2) return;
         const model = JSON.parse(result[0]) as AdaptiveModel;
         const observation = JSON.parse(result[1]) as ReplyPressureObservation;
-        const next = guardReplyPressure(model, observation);
+        const next = guardReplyPressure(model, observation, {
+            ...this.errorOptions,
+            capacityTtlMs: this.capacityTtlMs
+        });
         const won = await this.redis.eval(
             `if redis.call('GET',KEYS[1])~=ARGV[1] then return 0 end
              redis.call('SET',KEYS[1],ARGV[2],'PX',ARGV[3]); return 1`,
@@ -418,6 +465,7 @@ export class AdaptiveDelivery {
             strategy: this.strategy,
             guardEnabled: this.guardEnabled,
             replyPressure: m.guard,
+            recovery: m.recovery,
             cooldownUntil: m.errorProbe?.cooldownUntil,
             retreats: m.errorProbe?.retreats || 0,
             rate: m.rate,

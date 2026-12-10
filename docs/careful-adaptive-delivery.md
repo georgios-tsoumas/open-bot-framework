@@ -1,8 +1,9 @@
 # Reply-pressure protection and legitimate LLM delays
 
-**Status: opt-in local experiment.** Mixed-LLM load currently trades substantial
-throughput for admission waiting. The guard defaults off; review the measured
-results before enabling it in an existing deployment. No deployment was performed.
+**Status: opt-in local experiment.** The recovery revision improves mixed-load
+throughput and waiting in the completed comparisons below, but does not remove
+first-burst loss or improve every phase. The guard defaults off; review the
+measured results before enabling it. No deployment was performed.
 
 The error-based controller retains actual-reply correlation, per-connection
 learned surfaces and failure backoff. An additional guard holds upward probes
@@ -41,12 +42,40 @@ New work can produce a fresh warning and reduction.
 
 After three underfed windows with no queue/demand, at least eight recent sends
 and nonzero current traffic, an unused allowance is
-revalidated at 135% of recent actual traffic. This is a temporary operating
-allowance, not an erasure of learned capacity. Confirmed healthy demand can probe
-up again. With the guard enabled, upward steps are at most 10% and need at least
-two healthy completed cohorts; configured stricter limits still apply. Current
-traffic must exercise at least 75% of the allowance. Old successes arriving after
-demand falls cannot justify another increase or establish healthy capacity.
+revalidated at 135% of recent actual traffic, with a floor at recently proven
+capacity. This is a temporary operating allowance, not an erasure of learned
+capacity. See the recovery rules below. Current traffic must exercise at least
+75% of the allowance. Old successes arriving after demand falls cannot justify
+another increase.
+
+## Recovery revision
+
+The opt-in guard keeps a per-connection record of fully demonstrated capacity,
+including its reply latency. Two complete successful cohorts at comparable
+actual sending rates establish this record; unused configured allowance does
+not. Lower quiet traffic cannot renew its age or erase a fresh higher rate.
+Confidence expires after `BOT_ADAPTIVE_CAPACITY_TTL_MS` (five minutes by default).
+Pressure or failures immediately reduce it and invalidate pre-cut evidence.
+
+Recovery towards that recent capacity uses steps of at most 25%. Exploration
+above it uses at most 10% (5% near a known error boundary by default). Smaller
+configured growth limits still apply. Returning to a known rate compares delay
+with the latency demonstrated at that rate, rather than only the faster quiet
+period. Deterioration at a constant proven load can still cause backoff.
+
+Both kinds of increase require two healthy observation windows, fresh actual
+replies, current demand and at least 80% of the current probe generation replied,
+with no classified failures or skipped correlations. A generation must also be
+at least two windows and twice the median reply duration old. Pending work stays
+pending; it can still reach its original deadline and reduce admission.
+Provisional exploration cannot compound more than 25% above its anchor without
+fully completed successful cohorts proving more capacity. These bounds prevent
+a series of quick replies from indefinitely hiding slower failures.
+
+Learning scans a bounded, rotating set of cohorts so an unfinished LLM request
+does not block accounting for newer completed work. Each cohort is committed
+once using the existing Redis compare-and-set. Late failures still count once
+and reduce admission; cohort processing order does not change delivery order.
 
 Occasional 10-12 second LLM waits do not dominate the median and remain below
 the default 15-second age grace. A consistently slow healthy bot establishes its
@@ -61,6 +90,7 @@ normal deadline, rather than becoming an early artificial failure.
 BOT_ADAPTIVE_ENABLED=true
 BOT_ADAPTIVE_STRATEGY=errors
 BOT_ADAPTIVE_GUARD_ENABLED=true
+BOT_ADAPTIVE_CAPACITY_TTL_MS=300000
 BOT_ADAPTIVE_SLOW_REPLY_GRACE_MS=15000
 BOT_ADAPTIVE_REPLY_TIMEOUT_MS=30000
 ```
@@ -72,10 +102,14 @@ The grace should exceed legitimate reply duration with margin and be below the
 reply deadline to provide an early age warning. It is not a request timeout.
 No database migration, new Redis connection or new infrastructure is required.
 Signal keys expire after 32 observation windows; histogram size is bounded.
+Probe-generation counters expire after the greater of 32 windows or twice the
+reply deadline, refreshed by dispatch and terminal outcomes.
 
 Adaptive snapshots expose `guardEnabled` and `replyPressure`, including median,
 reference latency/rate, pending/aged counts, hold state, growth eligibility,
-retreats and unused-allowance revalidations. `failures` still counts classified
+retreats and unused-allowance revalidations. `recovery` exposes demonstrated
+capacity and its age, latency, recovery/exploration mode, probe evidence and
+unresolved requests. `failures` still counts classified
 actual-reply failures; it does not count protective holds or slow valid replies.
 
 ## Isolated experiments
@@ -106,7 +140,7 @@ Use `TEST_ADAPTIVE_GUARD_ENABLED=false` for an error-only control, or
 and traces; compare losses alongside successful-only latency and admission
 wait. A lower failure count alone is not proof of equal throughput.
 
-## Verification on 2026-12-10
+## Original guard verification on 2026-12-10 (before recovery revision)
 
 Experiments ran on an isolated local stack with unique Redis prefixes and Kafka
 topics. There were no production calls, deployments, pushes or bot changes.
@@ -173,3 +207,106 @@ Tests cover legitimate slow replies, distributed single-cut coordination, old
 pending-work fencing, explicit failure cooldowns, guard disable/rollback, idle
 periods, bounded growth and numerical round trips. End-to-end traces and the
 comparison plot are retained outside the repository.
+
+## Recovery verification on 2026-12-10
+
+The recovery revision retains the mathematical controller and learned reply
+surface. Tests compare it with the original guard, not with the earlier
+error-only policy. No production calls, bot changes or deployments were made.
+
+A completed Windows/WSL comparison used Node 24.15.0, isolated Redis/Kafka,
+five workers with 12 slots each, and the same mixed five-minute schedule:
+
+| Metric | Original guard | Recovery revision |
+| --- | ---: | ---: |
+| Delivered replies | 3,640 | 3,939 |
+| Missing replies | 12 | 13 |
+| Mean wait before bot receipt | 2.003 s | 1.545 s |
+| Successful non-LLM p95 | 6.651 s | 5.796 s |
+| Second 100-user phase: delivered replies/s | 15.86 | 20.84 |
+| Second 100-user phase: mean wait before bot receipt | 3.923 s | 2.154 s |
+| Second 100-user phase: successful non-LLM p95 | 7.082 s | 7.374 s |
+
+All 395 legitimate LLM callbacks arrived in the revised mixed run. Missing
+callbacks occurred during the first demand increase; there were no additional
+losses during recovery. The synthetic bot itself takes longer as arrival rate
+rises, so improved queue waiting does not imply every latency percentile falls.
+The initial allowance of 78/s remains an intentionally aggressive fixture;
+this revision does not eliminate first-burst loss.
+
+The revised 60-second all-LLM control delivered 477/477 with no protective cuts;
+its allowance grew from 8 to 8.8/s. A 90-second sudden-overload control delivered
+2,011 replies with four deliberately omitted callbacks, all counted as failures
+exactly once. These controls had no client HTTP errors, callback errors or
+premature acknowledgements.
+
+Several separate Windows runs terminated natively (`0xC0000409`) and are
+excluded, rather than counted as controller outcomes. One request in the first
+completed revised mixed run crossed a load-phase boundary during asynchronous
+conversation creation. The harness now rechecks eligibility after that setup;
+the subsequent Linux comparison uses the corrected harness for both versions.
+
+A fresh sequential comparison on the recovered dedicated Linux server used
+Node 22.23.2, the same code and emulator profile, isolated Redis and unique test
+Kafka topics. Both runs shared a 3 GB memory limit and a two-core CPU quota;
+observed test-process memory stayed below 1 GB. No other load experiment ran
+alongside either measurement. Both runs used fresh per-connection models.
+
+| Metric | Original guard | Recovery revision |
+| --- | ---: | ---: |
+| Delivered replies | 3,024 | 3,386 |
+| Missing replies | 0 | 0 |
+| Mean wait before bot receipt | 3.181 s | 2.543 s |
+| Successful non-LLM p95 | 8.676 s | 7.365 s |
+| Legitimate LLM callbacks delivered | 302/302 | 338/338 |
+
+Phase delivery rates (replies arriving in each 50-second interval):
+
+| Users | Original guard replies/s | Recovery replies/s |
+| --- | ---: | ---: |
+| 10 | 5.84 | 5.90 |
+| 50 | 8.54 | 11.82 |
+| 100 | 11.42 | 15.42 |
+| 20 | 11.86 | 12.12 |
+| 100 | 15.30 | 15.00 |
+| 10 | 7.32 | 7.26 |
+
+This comparison improved total delivery by 12.0%, mean admission waiting by
+20.0% and non-LLM p95 by 15.1%. Improvement was concentrated in the initial
+recovery from the low allowance. The second 100-user phase was slightly worse
+(15.00 vs 15.30 replies/s, non-LLM p95 8.019 vs 7.699 seconds), unlike the larger
+gain in that phase on Windows. The guard still made protective reductions.
+These are two completed comparisons, not evidence of universally optimal
+throughput. No request in either Linux run started after its schedule ended or
+outside its permitted user set; no HTTP, callback or premature-ACK errors occurred.
+
+The Linux all-LLM cold-start control delivered 520/520 before the revision and
+489/489 afterwards, with no protective cuts or false failures in either run.
+Final allowances were 10.648/s and 8.8/s respectively. Waiting for 80% of a probe
+generation to resolve makes the first minute more conservative when *every*
+reply takes 10-12 seconds: 6.0% fewer replies in this control. This revision
+therefore improves the tested mixed-workload recovery, not every workload's
+initial ramp. The guard remains opt-in rather than being enabled by default.
+
+The Linux sudden-overload control delivered 2,487 replies and intentionally
+dropped 32; all 32 reached the real timeout failure counter exactly once, with
+no HTTP, callback or premature-ACK errors. Together with the Windows run's four
+losses, this confirms that first-burst protection remains variable. It is not a
+matched before/after comparison for that scenario, and is not reported as one.
+
+Final validation: all 36 Jest suites passed on Linux with Node 24.15.0 and real
+Redis/Kafka (363 tests passed, one pre-existing skip). Build, TypeScript,
+targeted policy lint, formatting and diff checks passed, as did all six emulator
+profile/scheduling tests. The earlier Windows run passed 360 tests and failed
+three existing timing/port-binding assertions; the same full suite passed on
+Linux. A first Linux Jest attempt using Node 22 could not load ESM dependencies
+inside Jest; Node 24.15.0 resolved that test-runner compatibility issue. Load
+experiments on Linux ran successfully under Node 22.23.2.
+
+Tests cover fresh versus expired capacity, legitimate pending replies, bounded
+provisional exploration, stale-evidence rejection after backoff, latency at
+constant proven load, single distributed probe commits, nonblocking cohort
+accounting, late failure accounting and disabling the persisted guard. Raw
+results, interrupted-run diagnostics and comparison charts remain outside the
+repository. Temporary test Redis instances and local test Kafka were removed;
+the dedicated server's existing shared infrastructure was left running.
