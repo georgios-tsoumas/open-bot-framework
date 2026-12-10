@@ -1,6 +1,6 @@
 # OBF 2.0 deployment and initial production settings
 
-Target: **3,000 messages/minute (50/second)**. The local experiment passed at this rate with 600 WebSockets and a 4.5-second bot acknowledgement delay. These are starting settings for development validation, not a measured production saturation limit. The real hbf-bot and production Kafka cluster have not yet been tested with this version.
+Target: **3,000 messages/minute (50/second)**. A local benchmark passed at this rate with 600 WebSockets and a 4.5-second bot acknowledgement delay (see [Kafka dispatch](obf-v2-kafka.md#why-kafka-instead-of-per-partition-queues)). These are starting settings to validate in your environment, not a measured production saturation limit. They were measured with an emulated bot and a single-broker Kafka, not a real bot or a multi-broker production cluster.
 
 ## Compatibility and upgrade
 
@@ -16,7 +16,7 @@ The production image now starts all three roles together in one container. Keep 
 
 Use the API port for combined /health/live, /health/ready, /health/load and /health/metrics. Capacity-aware load balancers should use /health/admission; /health/load now remains HTTP 200 for metrics collection even when full. Keep the existing public REST and WebSocket URLs by updating their backend routing. Keep JWT_SECRET and REDIS_URI consistent across all roles. The API also retains the existing PostgreSQL, storage and admin settings.
 
-The checked-in docker-compose.yml runs one application container containing all three roles against existing Kafka. Remove any old command override that launches only the API and update the probes and autoscaling integration as described in the [DevOps handoff](obf-stack-deployment.md). The image-only deployment workflow does not configure the autoscaler or probes.
+The checked-in docker-compose.yml runs one application container containing all three roles against existing Kafka. Remove any old command override that launches only the API and update the probes and autoscaling integration as described in the [stack deployment guide](obf-stack-deployment.md). Building and publishing the image does not configure the autoscaler or probes.
 
 At cutover, stop admission to the old dispatch path and drain its active sends before starting the new path for the same conversations. Existing sockets may reconnect and replay through the new gateways. Do not mix old inline dispatch and new queued dispatch for a conversation and claim their sends are ordered together. No Redis flush is required. Rollback similarly requires draining/stopping Kafka workers first.
 
@@ -24,18 +24,18 @@ At cutover, stop admission to the old dispatch path and drain its active sends b
 
 For three available application instances, run one complete-stack container per pod. Each supervisor starts one API, one worker and one gateway process, so three pods provide three replicas of every role. All roles always scale together. Keep the existing REST and WebSocket ports routed to these pods.
 
-Start with **256 concurrent bot calls per worker**. At 50/second and 4.5 seconds per call, expected steady-state occupancy is approximately 225 calls across the service. Three workers provide a 768-call configured ceiling; losing one leaves 512. This is a concurrency allowance, not a throughput guarantee or a promise to hbf-bot that bursts will be safe. Each conversation still has only one active send. The tested performance run used one worker; multi-worker ordering tests passed, but three-replica production failover capacity has not been measured.
+Start with **256 concurrent bot calls per worker**. At 50/second and 4.5 seconds per call, expected steady-state occupancy is approximately 225 calls across the service. Three workers provide a 768-call configured ceiling; losing one leaves 512. This is a concurrency allowance, not a throughput guarantee or a promise to the bot that bursts will be safe. Each conversation still has only one active send. The tested performance run used one worker; multi-worker ordering tests passed, but three-replica production failover capacity has not been measured.
 
 Do not split exactly three single-process replicas into one API, one worker and one gateway in production: losing any role would interrupt service. If the existing instance resource limits cannot accommodate all three processes and the supervisor, adjust the complete-stack pod budget before rollout.
 
 ## Environment profile
 
-The root [.env.example](../.env.example) lists the new settings and defaults, with no credentials. Merge additions into existing environment configuration; it is not a full replacement for that configuration.
+The root [.env.example](../.env.example) lists every setting with local defaults and placeholder secrets. Replace the placeholders with real values from your secret store.
 
 | Variable | Recommended starting value | Reason |
 | --- | --- | --- |
 | KAFKA_BROKERS | Existing cluster's reachable bootstrap addresses | Every advertised broker address must also be reachable |
-| KAFKA_DISPATCH_TOPIC | obf-prod-v2-dispatch | Dedicated existing topic; use obf-dev-v2-dispatch in develop |
+| KAFKA_DISPATCH_TOPIC | obf-prod-v2-dispatch | Dedicated existing topic; use a separate topic per environment, such as obf-dev-v2-dispatch |
 | KAFKA_DISPATCH_GROUP | obf-prod-v2-dispatch-workers | Same group on all workers; separate by environment |
 | KAFKA_DISPATCH_PARTITIONS | 32 | Tested; parallelism within a partition does not require more partitions |
 | KAFKA_SECURITY_PROTOCOL | Match existing cluster; SASL_SSL if supported | Do not invent credentials or enable a different broker protocol |
@@ -70,7 +70,7 @@ WS_SEND_TIMEOUT_MS=10000
 WS_MAX_INBOUND_BYTES=65536
 ```
 
-These are queued-data bounds, not process RSS limits. The measured gateway peaked around 163 MiB in the large-reply slow-reader test; actual client payloads, reconnect bursts and TLS can change that. Set application/container memory with headroom and measure it in develop. Proxy request timeouts must exceed the 15-second send budget; use 30 seconds initially. WebSocket idle timeouts should exceed the 30-second heartbeat interval; 90 seconds is a starting point.
+These are queued-data bounds, not process RSS limits. The measured gateway peaked around 163 MiB in the large-reply slow-reader test; actual client payloads, reconnect bursts and TLS can change that. Set application/container memory with headroom and measure it in a staging environment. Proxy request timeouts must exceed the 15-second send budget; use 30 seconds initially. WebSocket idle timeouts should exceed the 30-second heartbeat interval; 90 seconds is a starting point.
 
 ## Existing Kafka and Redis configuration
 
@@ -78,6 +78,6 @@ Provision the topic explicitly, without changing shared broker configuration. If
 
 Redis must use noeviction and retain coordination receipts reliably. The local tests used AOF with appendfsync=always; retain that policy where supported and validate disk latency. Moving to everysec trades durability for speed and can lose about one second of writes after a crash. Persistence alone does not establish failover consistency; validate the existing Redis failover behavior before claiming duplicate protection through a Redis primary failure. Do not change a shared Redis server's policy without checking its other workloads. [Redis persistence](https://redis.io/docs/latest/management/persistence/).
 
-## Develop acceptance
+## Pre-production acceptance
 
-Run the existing emulator tests first, then the actual hbf-bot flow at 50 messages/second. Confirm per-conversation order, acknowledgement latency, failed sends, oldest pending request age, Kafka lag, gateway evictions/buffer bytes, Redis memory and all process RSS. Exercise losing a worker and a gateway at that offered rate before calling the production topology validated. This release's local test report covers emulated bots, not the real hbf-bot or a multi-broker failover.
+Run the existing emulator tests first, then your real bot flow at 50 messages/second. Confirm per-conversation order, acknowledgement latency, failed sends, oldest pending request age, Kafka lag, gateway evictions/buffer bytes, Redis memory and all process RSS. Exercise losing a worker and a gateway at that offered rate before calling the production topology validated. The local benchmarks cover emulated bots, not a real bot or a multi-broker failover.

@@ -4,13 +4,13 @@ For Kafka v2, use `TEST_V2=1` and `OBF_TEST_KAFKA_BROKERS=127.0.0.1:19092`. The 
 
 This harness distinguishes upstream bot acknowledgement failures from delayed bot replies and slow WebSocket readers. It launches three separate Node processes running the real OBF HTTP controllers, conversation service, JWT authorization, activity store, publisher and WebSocket gateway, sharing a dedicated Redis.
 
-Bot lookup and credential lookup use fixtures. PostgreSQL, S3, the production ingress and HBF's application logic are outside this experiment. HTTP and bot listeners bind to loopback; run on a trusted isolated host because the current gateway listens on all interfaces. Test JWT secrets are generated per run and passed to children through their environment. No production credentials are needed.
+Bot lookup and credential lookup use fixtures. PostgreSQL, S3, production ingress and any real bot logic are outside this harness. HTTP and bot listeners bind to loopback; run on a trusted isolated host because the current gateway listens on all interfaces. Test JWT secrets are generated per run and passed to children through their environment. No production credentials are needed.
 
-The emulator uses HBF's `MicrosoftBotFrameworkClient.sendMessageData` envelope and callback route: `POST {serviceUrl}/v3/conversations/{conversationId}/activities/{replyToId}`. It sends `Hello from George!`, preserving conversation, sender, recipient and correlation. It independently controls HTTP acknowledgement delay, callback delay, status, connection reset, no-reply behavior and response padding. Settings are snapshotted for each received activity. Its callback origins are restricted to the three fixture instances.
+The emulator replies the way a Bot Framework compatible bot client does, using the standard callback route: `POST {serviceUrl}/v3/conversations/{conversationId}/activities/{replyToId}`. It sends `Hello from George!`, preserving conversation, sender, recipient and correlation. It independently controls HTTP acknowledgement delay, callback delay, status, connection reset, no-reply behavior and response padding. Settings are snapshotted for each received activity. Its callback origins are restricted to the three fixture instances.
 
 ## Running
 
-Use a dedicated disposable Redis, never the production Redis. Example on helvia-private:
+Use a dedicated disposable Redis, never the production Redis. Example:
 
 ```bash
 docker run -d --name obf-resilience-redis -p 127.0.0.1:26379:6379 redis:7-alpine redis-server --save '' --appendonly no

@@ -120,9 +120,9 @@ The benchmark runs the real OBF HTTP controllers, worker and gateway with fixtur
 bot/credential lookup, local Redis/Kafka and a controlled callback endpoint. It uses
 two independent worker processes, checks ACK timing and per-conversation delivery
 order, and records the effect of a 10/s shared budget on 50 clients. Its two-second
-unfinished-work counter is an explicit simulation, not a measurement of hbf-bot.
+unfinished-work counter is an explicit simulation, not a measurement of a real bot.
 The polling comparison disables notification subscription only in the test fixture;
 it is a comparison of receipt-wakeup strategies, not an old-revision benchmark.
 
 The harness creates and deletes only unique test topics and dispatch-prefixed Redis
-keys. It never starts, reconfigures or calls hbf-bot and needs no production secrets.
+keys. It never calls a real bot and needs no production secrets.

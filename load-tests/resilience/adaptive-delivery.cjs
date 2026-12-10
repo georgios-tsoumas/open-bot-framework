@@ -1,5 +1,5 @@
 /* Isolated experiment: real API, gateway, two workers, Redis and Kafka; local
- * controlled bots only. No production credentials, endpoints, or hbf-bot changes. */
+ * controlled bots only. No production credentials, endpoints, or real bots. */
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');

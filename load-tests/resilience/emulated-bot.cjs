@@ -1,4 +1,4 @@
-/* Test-only HBF-compatible activity receiver. No production credentials or network targets. */
+/* Test-only Bot Framework compatible activity receiver. No production credentials or network targets. */
 const http = require('node:http');
 
 async function startEmulatedBot({ botToken, record, allowedOrigins }) {
@@ -50,7 +50,7 @@ async function startEmulatedBot({ botToken, record, allowedOrigins }) {
             if (!config.noReply)
                 schedule(() => {
                     void (async () => {
-                        // Same envelope and callback route used by HBF's MicrosoftBotFrameworkClient.sendMessageData.
+                        // Same envelope and callback route a Bot Framework compatible bot client uses to reply.
                         const reply = {
                             type: 'message',
                             text: 'Hello from George!' + 'x'.repeat(config.replyBytes),

@@ -1,5 +1,5 @@
 /* Local controlled endpoint only. Real API/worker/gateway, Redis, Kafka and bot callbacks;
- * fixture bot/credential lookup (no Postgres/S3). Never starts or changes hbf-bot.
+ * fixture bot/credential lookup (no Postgres/S3). Never calls a real bot.
  */
 const assert = require('node:assert/strict');
 const fs = require('node:fs');

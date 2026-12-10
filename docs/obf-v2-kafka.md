@@ -58,11 +58,11 @@ See the [environment example](../.env.example) and [production profile for 3,000
 
 All roles need the same Redis and JWT settings. API and workers need Kafka settings; the standalone gateway remains Redis-only. The API additionally needs the existing PostgreSQL, storage and public URL configuration. Readiness includes dispatch transport state for API/worker roles. Kafka topic creation is explicit, never an automatic production side effect of starting OBF.
 
-The producer uses idempotent Kafka writes with all in-sync replicas acknowledging. Replication, minimum in-sync replicas, retention and broker disk policy belong to topic/cluster provisioning. The local lab uses the existing single broker; it does not demonstrate multi-broker failover. Redis must retain its receipts reliably (`noeviction` and suitable persistence); the worker fails closed if a retained Kafka record has lost its Redis receipt.
+The producer uses idempotent Kafka writes with all in-sync replicas acknowledging. Replication, minimum in-sync replicas, retention and broker disk policy belong to topic/cluster provisioning. The included tests use a single local broker; they do not demonstrate multi-broker failover. Redis must retain its receipts reliably (`noeviction` and suitable persistence); the worker fails closed if a retained Kafka record has lost its Redis receipt.
 
 ## Local startup
 
-The existing helvia-private development broker is reachable at `localhost:19092`. Provision a dedicated local topic:
+With a development broker at `localhost:19092` (the README has a Docker example), provision a dedicated local topic:
 
 ```bash
 export KAFKA_BROKERS=localhost:19092
@@ -71,26 +71,54 @@ export KAFKA_DISPATCH_PARTITIONS=32
 export DISPATCH_PREFIX=obf-v2-kafka-local
 export DISPATCH_CONCURRENCY=256
 node scripts/provision-local-kafka.cjs
-# Configure the existing local Redis, database, storage, JWT and public URLs too.
+# Configure Redis, database, storage, JWT and public URLs too (see .env.example).
 npm run build
 npm run start:local
 ```
 
-The provisioning helper accepts only loopback brokers and `obf-local-` topics. It does not alter an existing topic's partition count. Use the existing deployment provisioning process for other environments.
+The provisioning helper accepts only loopback brokers and `obf-local-` topics. It does not alter an existing topic's partition count. Use your own provisioning process for other environments.
 
-Production uses `npm run start:prod` to start all three roles together. Individual entry points `start:api`, `start:worker` and `start:gateway` remain for diagnostics; they are not the production deployment model. See the [stack deployment handoff](obf-stack-deployment.md) for combined health and autoscaling. `DIRECTLINE_HOST` must point to the API reachable by the bot; `DIRECTLINE_SOCKET_URL` points to the gateway. `BOT_DISPATCH_MODE=inline` is retained only as an explicit inline comparison path. The default path is Kafka.
+Production uses `npm run start:prod` to start all three roles together. Individual entry points `start:api`, `start:worker` and `start:gateway` remain for diagnostics; they are not the production deployment model. See the [stack deployment guide](obf-stack-deployment.md) for combined health and autoscaling. `DIRECTLINE_HOST` must point to the API reachable by the bot; `DIRECTLINE_SOCKET_URL` points to the gateway. `BOT_DISPATCH_MODE=inline` is retained only as an explicit inline comparison path. The default path is Kafka.
 
 ## Verification
 
+The process-failure and full smoke tests expect a dedicated, disposable Redis and PostgreSQL. Never point them at shared or production services:
+
 ```bash
+docker run -d --name obf-v2-redis-20261203 -p 127.0.0.1:26389:6379 redis:7-alpine \
+  redis-server --appendonly yes --appendfsync always --maxmemory 512mb --maxmemory-policy noeviction
+docker run -d --name obf-test-postgres -p 127.0.0.1:25439:5432 \
+  -e POSTGRES_PASSWORD=obf-local-test-only -e POSTGRES_DB=obf_v2 postgres:16-alpine
+
 export OBF_TEST_REDIS_URI=redis://127.0.0.1:26389
 export OBF_TEST_KAFKA_BROKERS=127.0.0.1:19092
+npm run build
 npm test -- --runInBand
 TEST_V2=1 TEST_ACK_MS=4500 node load-tests/resilience/run.cjs /tmp/obf-kafka-slow linger
 TEST_REDIS_CONTAINER=obf-v2-redis-20261203 node load-tests/resilience/v2-run.cjs /tmp/obf-kafka-failures
 node load-tests/resilience/v2-full-smoke.cjs /tmp/obf-kafka-full
 ```
 
-The tests create and delete only unique `obf-local-` topics on loopback brokers. The shared development broker is never stopped. Process-failure tests stop only their own workers/APIs and, when explicitly named, the dedicated test Redis container. Set `OBF_TEST_DIRECTLINE_MODULE_DIR` to the installed `botframework-directlinejs` directory to include its client-level checks. Full API smoke requires the dedicated local PostgreSQL described in the earlier experiment guide.
+The tests create and delete only unique `obf-local-` topics on loopback brokers. The development broker is never stopped. Process-failure tests stop only their own workers/APIs and, when `TEST_REDIS_CONTAINER` names it, kill and restart the dedicated test Redis container. `v2-run.cjs` refuses any container name other than `obf-v2-redis-20261203`. `v2-full-smoke.cjs` boots the real API entry point against the test PostgreSQL above, creates bot credentials and a Web Chat site, exchanges real tokens and checks the bot acknowledgement separately from the reply. Set `OBF_TEST_DIRECTLINE_MODULE_DIR` to the installed `botframework-directlinejs` directory to include its client-level checks.
 
-Earlier BullMQ code and results are preserved in `/home/azureuser/obf-pre-kafka-source-20261204.tar.gz` and the `ack-compare-*` / `tuning-*` results. They are historical comparisons, not current runtime instructions. See the [Kafka experiment report](obf-v2-kafka-experiment.md) for measured results.
+## Why Kafka instead of per-partition queues
+
+An earlier OBF 2.0 prototype used BullMQ with 32 Redis-backed partitions, each processed with global concurrency one. Throughput then depends on how long the bot takes to acknowledge: at 50 messages/second and a 4.5-second acknowledgement, roughly 225 bot calls must be in flight to avoid a growing backlog, and 32 serial partitions cannot provide that. Conversations that hashed to the same partition also blocked each other. Raising the queue count helped only at a large cost in Redis connections (one per queue) and worker memory.
+
+Kafka partitions only assign work to consumers. The per-conversation scheduler inside each worker provides the ordering, so different conversations in the same partition run concurrently up to `DISPATCH_CONCURRENCY`.
+
+Local benchmark with 600 open WebSockets and 3,000 messages over 60 seconds (50/second), using an emulated bot, a dedicated Redis with AOF `appendfsync always`, a 5-second bot HTTP timeout and a 15-second send deadline:
+
+| Implementation | Immediate ACK: successful POSTs | Immediate ACK: POST p95 | 4.5-second ACK: successful POSTs | 4.5-second ACK: POST p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Pre-2.0 OBF, inline dispatch (three combined replicas) | 3,000 / 3,000 | 19 ms | 3,000 / 3,000 | 4,515 ms |
+| BullMQ prototype, 32 serial partitions | 3,000 / 3,000 | 131 ms | 99 / 3,000 | 15,048 ms |
+| Kafka, 32 partitions, 256 concurrent calls per worker | 3,000 / 3,000 | 103 ms | 3,000 / 3,000 | 4,607 ms |
+
+In the Kafka slow-acknowledgement run all replies arrived (reply p95 83 ms, callback-to-socket p95 20 ms), peak simultaneous bot calls was 229, and peak RSS was roughly 126/133/224 MiB for gateway/worker/API. The three service processes together used 6 Redis and 7 Kafka TCP connections. Kafka adds latency compared with the old inline path (about 84 to 92 ms at p95), in exchange for durable, ordered, horizontally scalable dispatch. These are fixed-workload results, not saturation limits.
+
+Other behaviour confirmed by the local harness:
+
+- **Slow readers.** With 20 sockets, 8 of them with paused TCP readers, 64 KiB replies and 100 messages/second for 30 seconds, all 3,000 POSTs succeeded, all 1,800 replies for the 12 healthy readers arrived, and the gateway closed the 8 stalled sockets, ending with zero queued bytes. Pre-2.0 OBF kept all 20 sockets open with about 36.5 MiB unsent.
+- **Slow-bot recovery.** A phase of bot acknowledgements slower than `BOT_HTTP_TIMEOUT_MS` returns `502 BotError` for those sends (their independent replies still arrive). Once the bot is fast again, sends succeed without restarting OBF.
+- **Worker crash.** After `SIGKILL`, a replacement worker does not resend an already-started bot call; the next message in that conversation waits for ownership to clear and then succeeds in order.

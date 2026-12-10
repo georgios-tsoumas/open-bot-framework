@@ -1,10 +1,6 @@
-# Multi-instance DirectLine (HAP-645)
+# Multi-instance Direct Line delivery
 
 For OBF 2.0's separate API, Kafka worker and gateway roles, use [the Kafka deployment guide](obf-v2-kafka.md). The delivery/replay rules below still apply; the old combined-replica launch examples are historical.
-
-Changes originate in `georgios-tsoumas/open-bot-framework`, targeting `develop`.
-The Helvia fork synchronizes from that branch after merge. Its deployment pipeline
-is maintained in the fork and is not introduced by this change.
 
 ## Delivery and replay
 
@@ -59,13 +55,37 @@ Rate-limit counters are shared under `obf:rl:`.
   listening. The baseline supports PostgreSQL and MySQL. Migration execution is
   not serialized across replicas; validate concurrent startup and existing-schema
   compatibility on the target database before release.
-- The upstream test workflow does not deploy. Before the fork deploys, configure
-  the coordinated cutover and require the regression tests to pass in its pipeline.
+- The CI test workflow does not deploy. Before deploying, plan the coordinated
+  cutover and require the regression tests to pass in your own pipeline.
+
+## Gateway protection
+
+Each gateway bounds the memory that slow or misbehaving clients can hold:
+
+- Socket counts track actual transports, including closing and replaced ones, not the
+  number of mapped conversations. Opening the same conversation again closes the
+  previous local socket, with forced termination after `WS_CLOSE_TIMEOUT_MS`.
+- Clients authenticate before the upgrade. At `MAX_WS_CONNECTIONS` new upgrades are
+  refused with HTTP 503; readiness stays independent of fullness.
+- Ping/pong liveness (`WS_HEARTBEAT_MS`) and a per-send deadline (`WS_SEND_TIMEOUT_MS`)
+  detect dead or stalled readers.
+- Pending outbound bytes are capped per socket (`WS_MAX_BUFFERED_BYTES`) and per gateway
+  (`WS_MAX_TOTAL_BUFFERED_BYTES`), and live messages queued during replay are capped per
+  socket (`WS_MAX_REPLAY_QUEUE_BYTES`). A reader that exceeds a budget is closed with
+  code 1013; its pending activities remain in Redis for replay within retention.
+- Replay reads bounded pages (`WS_REPLAY_PAGE_SIZE`), waits for write callbacks between
+  frames and gives up after `WS_REPLAY_TIMEOUT_MS`. Legacy numeric histories larger than
+  1,024 activities are rejected rather than sorted without a bound.
+
+These budgets cover application buffering, not kernel TCP buffers or total process
+memory, so tune them against real activity sizes and replay needs. A bot that
+acknowledges slower than `BOT_HTTP_TIMEOUT_MS` makes the client POST fail even though
+the bot may still process the activity and reply; blind client retries can duplicate
+bot work. The [resilience harness](../load-tests/resilience/README.md) reproduces both
+slow-bot and slow-reader cases.
 
 ## Validation
 
-See [connection resilience experiments](websocket-resilience-experiment.md) for buffering,
-heartbeat and replay limits, controlled bot delays, and the three-process test harness.
 `/health/load` also reports reserved application `bufferedBytes` and cumulative gateway
 event counters. A send-error counter counts failed writes, not unique disconnected clients.
 
@@ -77,8 +97,8 @@ numeric cursor transition, counter expiry, subscriber loss and command resend.
 
 Set `OBF_TEST_DIRECTLINE_MODULE_DIR` to an existing `botframework-directlinejs`
 installation to include the optional SDK compatibility test. Without a Redis URI,
-the integration suite is skipped; the upstream workflow supplies Redis explicitly.
+the integration suite is skipped; the CI workflow supplies Redis explicitly.
 
 These tests do not validate a full database-backed application boot, Kubernetes
-rollout, production load or the 200ms latency target. The inherited 24-hour counter
+rollout or production load. The inherited 24-hour counter
 expiry can repeat activity IDs, even though delivery cursors continue independently.
