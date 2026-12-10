@@ -1,6 +1,6 @@
 import { AdaptiveModel, ReplyGuardState } from './adaptive-policy';
 import { initialErrorProbe } from './error-boundary-policy';
-import { replyAgePressure } from './reply-age-evidence';
+import { measureReplyAge, pressureKeepFraction, replyAgePressure, trackReplyDrain } from './reply-age-evidence';
 import {
     freshCapacity,
     initialRecovery,
@@ -12,6 +12,9 @@ export interface ReplyPressureObservation {
     latestOk?: number;
     sentAges?: Record<string, number>;
     pendingAges?: Record<string, number>;
+    allSentAges?: Record<string, number>;
+    allPendingAges?: Record<string, number>;
+    allAgedPending?: number;
     window: number;
     now: number;
     windowMs: number;
@@ -36,6 +39,7 @@ export function guardReplyPressure(
 ): AdaptiveModel {
     if (model.guard && o.window <= model.guard.lastWindow) return model;
     const prior = model.guard;
+    const contiguous = prior?.lastWindow === o.window - 1;
     const g: ReplyGuardState = prior
         ? { ...prior }
         : {
@@ -91,30 +95,34 @@ export function guardReplyPressure(
     // Slow requests are not failures. Age only holds/reduces admission, after a
     // separate grace period; the original reply deadline remains authoritative.
     const excessPending = next.recovery ? replyAgePressure(next.recovery, o.sentAges, o.pendingAges) : false;
+    // Rolling completion medians may still describe pre-cut work. During the
+    // growth hold, only fresh post-cut pending pressure can justify another cut.
     const pressure =
-        (broadDelay && (growingTraffic || (verified > 0 && g.sentRps >= verified * 0.75))) ||
+        (o.now >= g.holdUntil && broadDelay && (growingTraffic || (verified > 0 && g.sentRps >= verified * 0.75))) ||
         oldPending ||
         excessPending;
+    const backlog = measureReplyAge(next.recovery?.replyProfile, o.allSentAges, o.allPendingAges);
+    const drainReady = next.recovery
+        ? trackReplyDrain(next.recovery, backlog, o.pending, o.allAgedPending, pressure, contiguous)
+        : true;
     // A bot can slow closed-loop clients before the admission queue fills.
     // Compare with actual recent traffic, not an unused configured allowance.
     const feeding = o.waiting > 0 || (o.sent >= 8 && o.currentRps >= g.sentRps * 0.6);
     g.growthAllowed =
         sufficient &&
         !pressure &&
+        drainReady &&
         o.now >= g.holdUntil &&
         g.sentRps >= model.rate * 0.75 &&
         o.currentRps >= model.rate * 0.75 &&
         o.demand > 0;
-    if (o.now < g.holdUntil) {
-        g.warningWindows = 0;
-        return next;
-    }
     g.warningWindows = pressure && feeding ? g.warningWindows + 1 : 0;
     const unused =
         o.sent >= 8 &&
         o.currentRps > 0 &&
         sufficient &&
         !pressure &&
+        o.now >= g.holdUntil &&
         o.waiting === 0 &&
         o.demand === 0 &&
         g.sentRps < model.rate * 0.6 &&
@@ -124,7 +132,9 @@ export function guardReplyPressure(
     let target = model.rate,
         reason = '';
     if (g.warningWindows >= 2) {
-        target = Math.max(0.1, Math.min(model.rate * 0.85, g.sentRps * 0.9));
+        const keep = pressureKeepFraction(measureReplyAge(next.recovery?.replyProfile, o.sentAges, o.pendingAges));
+        if (next.recovery) next.recovery.pressureKeepFraction = keep;
+        target = Math.max(0.1, Math.min(model.rate * 0.85, g.sentRps * keep));
         reason = excessPending
             ? 'excess-pending-replies-retreat'
             : oldPending
@@ -168,6 +178,8 @@ export function guardReplyPressure(
             r.lastEvidenceOk = 0;
             r.lastWindow = o.window;
             if (g.warningWindows >= 2) {
+                r.drainRequired = true;
+                r.drainHealthyWindows = 0;
                 r.verifiedRate = Math.min(r.verifiedRate, target);
                 r.verifiedReplyMs = 0;
                 r.invalidatedWindow = o.window;
@@ -182,7 +194,15 @@ export function guardReplyPressure(
         g.referenceMs = median || g.referenceMs;
         g.referenceRps = target;
         return next;
-    } else if (sufficient && !pressure && !g.growthAllowed && o.sent >= 8 && o.currentRps > 0) {
+    } else if (
+        sufficient &&
+        !pressure &&
+        drainReady &&
+        o.now >= g.holdUntil &&
+        !g.growthAllowed &&
+        o.sent >= 8 &&
+        o.currentRps > 0
+    ) {
         g.referenceMs = g.referenceMs * 0.9 + median * 0.1;
         g.referenceRps = g.referenceRps * 0.9 + g.sentRps * 0.1;
     }

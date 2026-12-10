@@ -49,6 +49,7 @@ local function finish(marker,key,outcome,latency)
             r.verifiedRate=math.min(r.verifiedRate,target); r.anchorRate=math.min(r.anchorRate,target)
             r.verifiedReplyMs=0
             r.invalidatedWindow=p.changedWindow; r.candidateWindows=0; r.healthyWindows=0; r.freshEvidenceReplies=0; r.lastEvidenceOk=0; r.mode='hold'
+            r.drainRequired=true; r.drainHealthyWindows=0
           end
           redis.call('SET',marker.base..':model',cjson.encode(model),'PX',marker.ttl)
         end
@@ -229,7 +230,7 @@ export const readPressure = `${clock}
           local oldest=redis.call('ZRANGE',KEYS[2],0,0,'WITHSCORES')
           local covered=historyStarted and (#oldest==0 or tonumber(oldest[2])-replyTimeout>=historyStarted)
           local ageEvidence=covered and replyTimeout<=windowMs*30 and redis.call('ZCARD',KEYS[2])<=4096
-          if ageEvidence then o.sentAges={}; o.pendingAges={} end
+          if ageEvidence then o.sentAges={}; o.pendingAges={}; o.allSentAges={}; o.allPendingAges={} end
           local history=ageEvidence and math.max(3,math.ceil(replyTimeout/windowMs)+1) or 3
           for offset=0,history do
             local pairs=redis.call('HGETALL',ARGV[3]..':signal:'..(epoch-offset))
@@ -242,9 +243,10 @@ export const readPressure = `${clock}
               if offset==1 and k=='ok' then o.latestOk=v end
               if ageEvidence and string.sub(k,1,1)=='a' then
                 local age=now-((epoch-offset)*windowMs+tonumber(string.sub(k,2))*250)
-                if age<=ageHorizon then
+                if age<=replyTimeout then
                   local bin=tostring(math.max(0,math.floor(age/250)))
-                  o.sentAges[bin]=(o.sentAges[bin] or 0)+v
+                  o.allSentAges[bin]=(o.allSentAges[bin] or 0)+v
+                  if age<=ageHorizon then o.sentAges[bin]=(o.sentAges[bin] or 0)+v end
                 end
               end
             end
@@ -253,9 +255,10 @@ export const readPressure = `${clock}
             local pending=redis.call('ZRANGE',KEYS[2],0,4095,'WITHSCORES')
             for i=2,#pending,2 do
               local age=now+replyTimeout-tonumber(pending[i])
-              if age>=0 and age<=ageHorizon then
+              if age>=0 and age<=replyTimeout then
                 local bin=tostring(math.floor(age/250))
-                o.pendingAges[bin]=(o.pendingAges[bin] or 0)+1
+                o.allPendingAges[bin]=(o.allPendingAges[bin] or 0)+1
+                if age<=ageHorizon then o.pendingAges[bin]=(o.pendingAges[bin] or 0)+1 end
               end
             end
           end
@@ -267,6 +270,7 @@ export const readPressure = `${clock}
           end
           o.waiting=redis.call('ZCARD',KEYS[3]); o.pending=redis.call('ZCARD',KEYS[2])
           o.agedPending=redis.call('ZCOUNT',KEYS[2],'('..(lastCut+tonumber(ARGV[2])),now+tonumber(ARGV[2])-tonumber(ARGV[4]))
+          o.allAgedPending=redis.call('ZCOUNT',KEYS[2],'-inf',now+tonumber(ARGV[2])-tonumber(ARGV[4]))
           local generation=model.errorProbe and model.errorProbe.generation or 0
           local values=redis.call('HMGET',ARGV[3]..':generation:'..generation,'sent','ok','failed','skipped','started')
           o.generationSent=tonumber(values[1]) or 0; o.generationOk=tonumber(values[2]) or 0

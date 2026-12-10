@@ -5,8 +5,10 @@ throughput and waiting in the completed comparisons below, but does not remove
 first-burst loss or improve every phase. Set only `BOT_ADAPTIVE_ENABLED=true`;
 the guard and recovery use code defaults without additional environment variables.
 The experiments below were isolated; no production traffic was used for them.
-The latest evidence-preserving recovery results are in
-[the exposure-budget verification](#exposure-budget-verification-on-2026-12-10).
+The latest targeted protection results are in
+[the pressure-retreat verification](#pressure-retreat-verification-on-2026-12-10).
+The earlier [exposure-budget comparison](#exposure-budget-verification-on-2026-12-10)
+is retained, including the protection failure that motivated this follow-up.
 
 The error-based controller retains actual-reply correlation, per-connection
 learned surfaces and failure backoff. An additional guard holds upward probes
@@ -25,6 +27,11 @@ A broad slowdown means the median rose by at least 50% and 250 ms while actual
 traffic rose at least 15% above its reference. This holds a probe immediately.
 Two consecutive pressure windows while demand is present reduce admission to
 the smaller of 85% of the allowance and 90% of the actual recent sending rate.
+For learned excess-pending pressure, severity can reduce that retained fraction
+of actual traffic from 90% down to 50%:
+`keep = clamp((expectedSlow + tolerance) / observedSlow, 0.5, 0.9)`.
+The target remains the smaller of that result and 85% of the current allowance.
+This is a relative per-connection retreat, not a fixed sending-rate cap.
 This avoids taking 15% off a high allowance that was never being exercised.
 Demand is checked against actual recent sending traffic (or a waiting queue),
 not against the configured allowance: slow replies can self-throttle closed-loop
@@ -52,7 +59,19 @@ three windows. Unused-allowance revalidation does not pause admission.
 Old pending work predating the cut cannot independently cause another age-based
 cut. Generation fencing prevents late failures from the already-retreated
 workload from repeatedly multiplying that cut. Failures are still counted.
-New work can produce a fresh warning and reduction.
+Fresh post-cut pending pressure continues to accumulate warnings during the
+upward-probe hold and can cause a second reduction after two confirmed windows.
+Rolling pre-cut completion medians alone cannot cause a second cut in that hold.
+
+After a protective cut, upward growth also needs two consecutive healthy drain
+observations. The full backlog must have no pressure and either at most one
+excess slow request or non-increasing excess. Missing/gapped observations reset
+confirmation; with no complete learned profile, the fallback requires no aged
+pending work and a non-growing pending population (or no pending work at all).
+Healthy expected LLM replies may remain outstanding. Fresh-cut evidence and
+full-backlog evidence are kept separate. Snapshots expose `drainRequired`,
+`drainHealthyWindows`, `backlogExpectedSlow`, `backlogObservedSlow`,
+`backlogExcess` and the selected `pressureKeepFraction`.
 
 After three underfed windows with no queue/demand, at least eight recent sends
 and nonzero current traffic, an unused allowance is
@@ -419,3 +438,49 @@ targeted lint and formatting passed. Eight emulator/schedule tests also passed.
 The new tests cover incomplete histories, expected LLM tails, excess pending
 work, out-of-order complete cohorts, shared exposure across generations, sparse
 fresh evidence, tiny probe suppression and distributed one-time commits.
+
+
+## Pressure-retreat verification on 2026-12-10
+
+This follow-up closes the observed protection gap in the tested minority-tail
+profile. It changes three controller behaviors: severity-dependent cuts against
+actual recent traffic, fresh post-cut pressure checks during the upward-growth
+hold, and two consecutive backlog-drain confirmations before growth resumes.
+Old pending work can hold growth, but cannot independently cascade rate cuts.
+Expected healthy LLM work does not have to reach zero to permit recovery.
+
+The emulator and all thresholds are unchanged from the exposure-budget tests.
+The same isolated server ran real API, gateway, five workers with 12 slots each,
+Redis and Kafka. The cold stress cases still start at 78/s; production defaults
+remain 8/s and require no new environment variables.
+
+| Scenario | Duration | Replies delivered | Missing | Synthetic unhealthy probes | Protective cuts |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cold minority-tail overload, previous revision | 60 s | 1,931 | 0 | 23 | 4 |
+| Cold minority-tail overload, targeted retreat | 60 s | 1,493 | 0 | 0 | 2 |
+| Sustained minority-tail overload | 180 s | 4,236 | 0 | 0 | 6 |
+| Minority-tail overload + 10% legitimate LLM replies | 60 s | 1,734 | 0 | 0 | 3 |
+| Healthy 10% LLM control | 60 s | 3,157 | 0 | 0 | 0 |
+| Healthy all-LLM control, initial rate 8/s | 60 s | 529 | 0 | Not part of this fixture | 0 |
+| Rollercoaster 10 -> 100 -> 50 -> 20 -> 100 users | 300 s | 5,171 | 0 | 0 | 3 |
+
+The cold stress control deliberately trades about 23% of total exchanges for
+avoiding the prior unhealthy interval. The sustained run exercised 313 overload
+tails without failing synthetic health. The rollercoaster delivered 5,171 versus
+5,112 in the preceding revision, with 149 overload tails versus 185 and three
+protective cuts versus four. This is broadly retained throughput with stronger
+protection, not evidence of a large throughput gain.
+
+All 517 legitimate LLM replies in the rollercoaster, all 315 in the healthy mixed
+control and all 529 in the all-LLM control arrived. The healthy mixed control was
+essentially unchanged (3,157 versus 3,158). HTTP failures, callback failures and
+premature acknowledgements were zero in the new runs. No production bot traffic
+was generated.
+
+Before dashboard instrumentation, all 40 backend suites passed against real
+Redis and Kafka: 386 passed, one pre-existing skip. Seven new focused regressions
+cover severe/moderate retreat, fresh pressure during the hold, old backlog drain,
+rolling pre-cut latency, incomplete evidence, interrupted windows and increasing
+excess. The existing Redis test now verifies full-backlog and fresh-history
+separation. Builds, TypeScript and targeted lint also passed. Raw traces and the
+before/after comparison are retained outside the repository.

@@ -97,8 +97,11 @@ integration('adaptive actual-reply correlation and distributed learning', () => 
         );
         expect((await read()).pendingAges).toEqual({});
         expect((await read()).sentAges).toEqual({});
+        expect(Object.values((await read()).allPendingAges!)).toEqual([1]);
+        expect(Object.values((await read()).allSentAges!).reduce((a, b) => a + b, 0)).toBe(20);
         // A shorter retention window cannot cover thirty-second pending work.
         expect((await read(100)).sentAges).toBeUndefined();
+        expect((await read(100)).allSentAges).toBeUndefined();
         // Nor may an upgrade compare untracked, older pending work to new arrivals.
         await redis.hset(`${base}:budget`, 'ageHistoryStartedAt', now);
         expect((await read()).sentAges).toBeUndefined();
