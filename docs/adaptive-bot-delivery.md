@@ -8,6 +8,22 @@ This opt-in experiment implements a two-input learned response surface: actual b
 `BOT_ADAPTIVE_STRATEGY=latency` preserves the previous 5% probing / early latency-retreat
 algorithm for comparison and rollback. Adaptive delivery itself remains opt-in.
 
+Setting only `BOT_ADAPTIVE_ENABLED=true` includes reply-pressure protection and
+bounded recovery automatically. No other adaptive environment variables are
+required. Defaults are 8 requests/s initially, 2-second observation windows,
+15-second slow-reply grace, a 30-second actual-reply deadline and five minutes of
+confidence in recently proven capacity. The guard preserves healthy capacity
+through quiet periods, permits bounded probes from fresh replies without calling
+pending work successful, and keeps completed learning from waiting behind an
+unrelated slow LLM reply. See [recovery behavior and measurements](careful-adaptive-delivery.md).
+
+The error-only discovery description below applies when
+`BOT_ADAPTIVE_GUARD_ENABLED=false`. With the default guard, exploration is at most
+10% and recovery toward recently proven capacity at most 25%, with at least two
+healthy observation windows. Broad delay or aged-pending pressure can hold or
+reduce admission before a reply is classified as failed. Smaller configured
+growth limits still apply. Elastic worker slots remain a separate opt-in.
+
 The **probe discovers** capacity; the **surface learns** a separate operating
 recommendation per bot connection. Completed, demand-backed probes train the mapping
 from actual reply delay and failure fraction to observed supported rates. The model
@@ -181,6 +197,10 @@ All replicas must use the same adaptive configuration and dispatch prefix. Defau
 Models are polled in rotating batches of 64 connections per worker tick, with bounded expiry/cohort processing. Large connection counts or large backlogs can delay learning updates. No new database migration, public delivery state, Redis connection per request, or bot code change is required.
 
 ## Local experiment
+
+For successful HTTP ACKs followed by load-dependent delay and missing callbacks,
+see the [silent-overload emulator](silent-overload-emulator.md). It exercises real
+reply-timeout feedback without changing the controller or sending production traffic.
 
 Use `OBF_TEST_REDIS_URI=redis://127.0.0.1:16379/13 OBF_TEST_KAFKA_BROKERS=127.0.0.1:19092 node load-tests/resilience/adaptive-delivery.cjs <output-directory>` after building. The harness requires loopback Redis/Kafka, creates isolated topics/prefixes, starts a real API, gateway and two workers, and accepts only its local bot callback origins. It exercises fast replies with slow ACKs, increasing processing delay, a gradual rate-dependent reply delay, and fast replies selectively lost during an overload phase. `TEST_ADAPTIVE_CASE` selects one case and `TEST_ADAPTIVE_SECONDS` overrides its traffic duration. It records model snapshots and worker-slot counts for inspection. Production is not part of this test.
 

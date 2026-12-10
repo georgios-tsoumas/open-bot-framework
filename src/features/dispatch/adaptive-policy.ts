@@ -41,7 +41,25 @@ export interface ErrorProbeState {
     lossWindow?: number;
     reconciledLossWindow?: number;
 }
+export interface ReplyGuardState {
+    lastWindow: number;
+    referenceMs: number;
+    referenceRps: number;
+    warningWindows: number;
+    unusedWindows: number;
+    holdUntil: number;
+    lastCutAt: number;
+    growthAllowed: boolean;
+    sentRps: number;
+    medianMs: number;
+    agedPending: number;
+    pending: number;
+    retreats: number;
+    revalidations: number;
+}
 export interface AdaptiveModel {
+    recovery?: RecoveryState;
+    guard?: ReplyGuardState;
     errorProbe?: ErrorProbeState;
     operatingRate?: number;
     surfacePrediction?: number;
@@ -59,7 +77,28 @@ export interface AdaptiveModel {
     probeCredit?: number;
     probe?: ProbeState;
 }
+export interface RecoveryState {
+    capacityTtlMs: number;
+    verifiedRate: number;
+    verifiedAt: number;
+    verifiedReplyMs: number;
+    invalidatedWindow: number;
+    proofWindow: number;
+    candidateRate: number;
+    candidateReplyMs: number;
+    candidateWindows: number;
+    anchorRate: number;
+    generation: number;
+    healthyWindows: number;
+    lastEvidenceOk: number;
+    lastWindow: number;
+    mode: 'hold' | 'recover' | 'explore';
+    observedSent: number;
+    observedOk: number;
+    unresolved: number;
+}
 export interface ReplyObservation {
+    latencyBins?: Record<string, number>;
     sent: number;
     ok: number;
     failed: number;
