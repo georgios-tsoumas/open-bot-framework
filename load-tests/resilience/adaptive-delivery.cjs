@@ -334,6 +334,20 @@ async function scenario(name, options, output) {
             // Fixtures must prove the shipped defaults, not inherited shell settings.
             for (const key of Object.keys(process.env)) if (key.startsWith('BOT_ADAPTIVE_')) delete process.env[key];
         }
+        if (options.adaptiveTuning) {
+            // Exercise the same revisioned runtime settings used by the dashboard.
+            // Seed only this fixture's unique connection, before any worker sees traffic.
+            const dist = process.env.OBF_TEST_DIST || path.resolve(__dirname, '../../dist');
+            const requireBuild = require('node:module').createRequire(path.join(dist, 'package.json'));
+            const { ConfigService } = requireBuild('@nestjs/config');
+            const { AdaptiveDelivery } = require(path.join(dist, 'src/features/dispatch/adaptive-delivery.js'));
+            const { tuningDefaults, validateTuning } = require(path.join(dist, 'src/features/dispatch/adaptive-tuning.js'));
+            const config = new ConfigService(env);
+            const overrides = validateTuning(options.adaptiveTuning, tuningDefaults(config));
+            const adaptive = new AdaptiveDelivery(redis, config, prefix);
+            await redis.set(`${adaptive.key({ botConnectionId: name, endpoint })}:settings`, JSON.stringify({ revision: 1, overrides }));
+            fs.writeFileSync(path.join(output, 'applied-settings.json'), JSON.stringify({ revision: 1, overrides }, null, 2));
+        }
         const gateway = await spawn('gateway', env);
         const api = await spawn('api', { ...env, TEST_GATEWAY_URL: gateway.wsUrl });
         allowed.add(api.url);
@@ -610,6 +624,14 @@ async function scenario(name, options, output) {
         await until(() => !polling);
         const modelKeys = await redis.keys(`${prefix}:adaptive:v1:bot:*:model`);
         const models = modelKeys.length ? (await redis.mget(...modelKeys)).map(v => JSON.parse(v)) : [];
+        if (options.adaptiveTuning) {
+            assert(models.length > 0, 'Tuned scenario must create a model');
+            for (const model of models) {
+                assert.equal(model.settingsRevision, 1, 'Worker must apply the seeded settings revision');
+                for (const [key, value] of Object.entries(options.adaptiveTuning))
+                    assert.equal(model.tuning?.[key], value, `Worker tuning mismatch: ${key}`);
+            }
+        }
         const concurrencies = snapshots
             .flatMap(s => s.loads || [])
             .map(x => x.worker?.concurrency)
