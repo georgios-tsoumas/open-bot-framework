@@ -18,7 +18,7 @@ const cohort = (window: number, ms = 8000, rate = 30, failed = 0): ReplyObservat
 });
 const pace = (m: AdaptiveModel, now: number) =>
     paceEquilibrium(m, {
-        window: now / 2000,
+        window: Math.floor(now / 2000),
         now,
         windowMs: 2000,
         sent: m.rate * 6,
@@ -31,6 +31,56 @@ const pace = (m: AdaptiveModel, now: number) =>
         agedPending: 0
     });
 describe('experimental learned equilibrium', () => {
+    it('allows 40% discovery after sustained utilized backlog in distinct windows', () => {
+        let m = model();
+        Object.assign(m.equilibrium!, {
+            baselineMs: 8000,
+            recentMs: 8000,
+            healthySince: 1000,
+            lastSampleWindow: 20,
+            lastDecisionAt: 85000
+        });
+        m = pace(m, 100000);
+        expect(m.rate).toBe(30);
+        expect(m.equilibrium!.loadedDemandWindows).toBe(1);
+        m = pace(m, 100500);
+        expect(m.equilibrium!.loadedDemandWindows).toBe(1);
+        m = pace(m, 102000);
+        expect(m.rate).toBeCloseTo(42);
+        expect(pace(m, 200000).rate).toBeCloseTo(42);
+    });
+    it.each(['underused', 'shrinking', 'quiet', 'gap'])('does not boost discovery with %s demand', kind => {
+        let m = model();
+        Object.assign(m.equilibrium!, {
+            baselineMs: 8000,
+            recentMs: 8000,
+            healthySince: 1000,
+            lastSampleWindow: 20,
+            lastDecisionAt: 85000
+        });
+        m = pace(m, 100000);
+        const o = {
+            ...pressure(kind === 'gap' ? 104000 : 102000, kind === 'quiet' ? 0 : kind === 'shrinking' ? 99 : 100),
+            sent: kind === 'underused' ? 60 : 180
+        };
+        const next = paceEquilibrium(m, o);
+        expect(next.equilibrium!.loadedDemandWindows).toBeLessThan(2);
+        expect(next.rate).toBeLessThanOrEqual(37.5);
+    });
+    it('keeps the existing latency gate even when strong demand qualifies', () => {
+        let m = model();
+        Object.assign(m.equilibrium!, {
+            baselineMs: 8000,
+            recentMs: 10000,
+            healthySince: 1000,
+            lastSampleWindow: 20,
+            lastDecisionAt: 85000
+        });
+        m = pace(m, 100000);
+        m = pace(m, 102000);
+        expect(m.equilibrium!.loadedDemandWindows).toBe(2);
+        expect(m.rate).toBeLessThanOrEqual(30);
+    });
     it('uses up to 25% discovery only with demand and fresh completed evidence', () => {
         const m = model();
         Object.assign(m.equilibrium!, { baselineMs: 8000, recentMs: 8000, healthySince: 1000, lastSampleWindow: 20 });

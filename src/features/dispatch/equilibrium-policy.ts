@@ -23,6 +23,10 @@ export interface EquilibriumState {
     /** A growth decision needs a completed cohort admitted after the previous increase.
      * Optional so already persisted experimental models remain readable. */
     lastGrowthWindow?: number;
+    /** Distinct pressure windows qualify stronger discovery. Optional for persisted models. */
+    demandWindow?: number;
+    demandWaiting?: number;
+    loadedDemandWindows?: number;
 }
 export const initialEquilibrium = (rate: number): EquilibriumState => ({
     mode: 'normal',
@@ -173,6 +177,15 @@ export function paceEquilibrium(model: AdaptiveModel, o: ReplyPressureObservatio
     if (!model.equilibrium || model.equilibrium.mode === 'outage') return model;
     const s = { ...model.equilibrium };
     const m = { ...model, equilibrium: s };
+    const sentRps = (o.sent * 1000) / (3 * o.windowMs);
+    if (o.window > (s.demandWindow ?? -1)) {
+        const contiguous = s.demandWindow === o.window - 1;
+        const utilized = sentRps >= model.rate * 0.85;
+        const sustained = contiguous && o.waiting >= (s.demandWaiting ?? 0);
+        s.loadedDemandWindows = utilized && o.waiting > 0 ? (sustained ? (s.loadedDemandWindows ?? 0) + 1 : 1) : 0;
+        s.demandWindow = o.window;
+        s.demandWaiting = o.waiting;
+    }
     const restoring = s.mode === 'recover';
     const interval = restoring
         ? Math.max(o.windowMs * 2, Math.min(10000, s.baselineMs))
@@ -189,7 +202,11 @@ export function paceEquilibrium(model: AdaptiveModel, o: ReplyPressureObservatio
     // backlog by two seconds of completed throughput to size the next step.
     const completedRps = (o.ok * 1000) / (3 * o.windowMs);
     const pressure = Math.min(1, o.waiting / Math.max(1, completedRps * 2));
-    const step = restoring ? 0.1 + 0.3 * pressure : 0.01 + 0.24 * pressure;
+    // Stronger discovery needs sustained, non-shrinking admission backlog AND
+    // >=85% actual utilization for two distinct windows. Retry polls alone do
+    // not qualify. Recovery, latency gates, holds and failure memory are unchanged.
+    const discoveryCeiling = (s.loadedDemandWindows ?? 0) >= 2 ? 0.4 : 0.25;
+    const step = restoring ? 0.1 + 0.3 * pressure : 0.01 + (discoveryCeiling - 0.01) * pressure;
     let targetCapacity = s.capacityRate;
     const reference = Math.max(m.minimumRate ?? 10, s.healthyRate);
     const ceiling =
