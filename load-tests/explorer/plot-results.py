@@ -6,7 +6,7 @@ import matplotlib.pyplot as plt
 root = Path(sys.argv[1])
 trials = [json.loads(p.read_text()) for p in sorted((root / 'search-v2').glob('trial-*.json'))]
 fig, axes = plt.subplots(2, 2, figsize=(13, 8), layout='constrained')
-fig.suptitle('OBF offline explorer — measured validation', fontsize=17)
+fig.suptitle('OBF offline explorer — full-stack gains and regression', fontsize=17)
 scores = [r['score'] for r in trials]
 axes[0, 0].plot(scores, '.', color='#6b7280', label='Each trial')
 axes[0, 0].plot([min(scores[:i+1]) for i in range(len(scores))], color='#4f46e5', label='Best so far')
@@ -32,9 +32,14 @@ for ax in [axes[0, 1], axes[1, 0]]:
 axes[0, 1].set_title('Real full-stack allowance')
 axes[1, 0].set_title('Real full-stack completed replies (10-second bins)')
 rows = json.loads((root / 'full-stack-comparison.json').read_text())
-mixed = [r for r in rows if r['case'] == 'mixed']
-axes[1, 1].bar([r['label'] for r in mixed], [r['recoveryFailedPosts'] for r in mixed], color=list(colors.values()))
-axes[1, 1].set(title='Failed POSTs in healthy recovery', ylabel='Requests out of 9,000')
-for i, r in enumerate(mixed): axes[1, 1].text(i, r['recoveryFailedPosts']+40, str(r['recoveryFailedPosts']), ha='center')
+for label, shift, color in [('baseline', -.18, colors['baseline']), ('candidate', .18, colors['tuned'])]:
+    mixed = next(r for r in rows if r['label'] == label and r['case'] == 'mixed')
+    bounded = next(r for r in rows if r['label'] == label and r['case'] == 'bounded-bot')
+    values = [mixed['recoveryFailedPosts'], bounded['failedPosts']]
+    positions = [shift, 1+shift]
+    axes[1, 1].bar(positions, values, width=.36, label=label, color=color)
+    for x, v in zip(positions, values): axes[1, 1].text(x, v+55, str(v), ha='center')
+axes[1, 1].set(title='Client failures: gain and regression', ylabel='Failed POSTs', xticks=[0, 1], xticklabels=['Recovery\n9,000 requests each', 'Capacity\nClosed-loop demand'])
+axes[1, 1].legend()
 for ax in axes.flat: ax.grid(axis='y', alpha=.2); ax.spines[['top', 'right']].set_visible(False)
 fig.savefig(root / 'comparison.png', dpi=150)
