@@ -1,1 +1,2 @@
 optuna==4.6.0
+matplotlib==3.10.9

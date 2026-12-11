@@ -41,7 +41,12 @@ study.enqueue_trial(baseline)
 study.enqueue_trial({**baseline, 'discoveryLatencyMultiplier': 0.5})
 try:
     study.optimize(objective, n_trials=args.trials)
-    candidates = sorted([t for t in study.trials if t.value is not None and max(t.user_attrs['constraints']) <= 0], key=lambda t: t.value)[:3]
+    candidates, seen = [], set()
+    for trial in sorted([t for t in study.trials if t.value is not None and max(t.user_attrs['constraints']) <= 0], key=lambda t: t.value):
+        key = json.dumps(trial.params, sort_keys=True)
+        if key in seen: continue
+        seen.add(key); candidates.append(trial)
+        if len(candidates) == 3: break
     validation = [{'label': 'baseline', 'overrides': baseline, **evaluate(baseline, validation_seeds)}]
     for trial in candidates:
         validation.append({'label': f'trial-{trial.number}', 'overrides': trial.params, **evaluate(trial.params, validation_seeds)})

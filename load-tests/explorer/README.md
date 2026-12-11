@@ -27,9 +27,12 @@ fixed time in the actual Lua string; production scripts are not edited.
 
 The search persists its seed, objective, bounds, trial results and SQLite study.
 Two seeds per scenario train the search; three different seeds validate the top
-three candidates. Unseen capacities and durations provide further scenario
+three distinct candidates. Unseen capacities and durations provide further scenario
 holdouts. Trial 0 is the saved baseline; trial 1 changes only the latency
 multiplier to 0.5. Candidate selection and deployment are separate actions.
+The first study initially shortlisted a duplicate configuration; the recorded
+`unique-shortlist.py` completes the missing distinct evaluation without changing
+the objective or adding optimization trials. Later studies deduplicate directly.
 
 ## Model and boundaries
 
@@ -81,6 +84,8 @@ inputs/outputs; `replay.cjs DIRECTORY` checks exact output parity against the
 frozen build. Replay validates the policy adapter, not counterfactual behavior.
 `compare-full-stack.py BASELINE CANDIDATE OUTPUT` summarizes the existing mixed
 and bounded-bot fixtures independently from virtual scores.
+`plot-results.py EXPERIMENT_DIRECTORY` renders the recorded search and full-stack
+comparison. It expects `search-v2`, `baseline`, `tuned` and the comparison JSON.
 
 `launch-validation.py` is the recorded server-specific launcher for the isolated
 2026-12-12 experiment. It uses only loopback endpoints, UUID Kafka topics and a
