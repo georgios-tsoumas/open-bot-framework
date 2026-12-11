@@ -20,7 +20,7 @@ you know what you are doing.** Changes require reviewing the before/after values
 acknowledging the warning, and choosing **Save and apply**. Merely opening the
 panel or loading defaults/history does not change traffic.
 
-Live controls cover adaptive enablement, minimum and cold-start allowances,
+Live controls cover Adaptive / Fixed mode, fixed sending rate, minimum and cold-start allowances,
 pending-reply limits and deadlines, failure backoff and fallback, growth holds,
 recovery steps, discovery steps, demand qualification, learning half-lives, and
 delay sensitivity. Field descriptions include units, valid ranges and effective
@@ -141,3 +141,17 @@ frontend builds, TypeScript and targeted lint. Browser outage testing verified
 that failed telemetry reads retain the last samples with an explicit alert and
 recover after the API returns. The test Redis and owned runtime processes were
 removed after verification; no production deployment was made.
+
+### Fixed mode
+
+Choosing **Fixed** disables automatic adaptation and uses an explicit per-connection
+sending rate (default 10 msg/s, range 10–100,000), shared across workers through
+Redis with a burst allowance of one. It does not force traffic when demand is low.
+Existing deployment endpoint caps, Retry-After/cooldowns and per-conversation
+ordering still apply, so achieved throughput can be lower than the configured rate.
+With the equilibrium strategy, disabling adaptation now defaults to this 10/s cap
+instead of bypassing admission when the deployment endpoint cap is zero. Legacy
+strategies retain their deployment-configured limiter. Switching back to Adaptive
+preserves learned history. Pending adaptive observations retain their deadlines.
+The dashboard mode comes from current configuration even before any traffic, not
+from the environment default or an old chart sample.

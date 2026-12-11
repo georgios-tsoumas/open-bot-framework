@@ -10,6 +10,15 @@ const field = (label: string, value: number, min: number, max: number, unit: str
     help
 });
 export const tuningFields = {
+    fixedRate: field(
+        'Fixed sending rate',
+        10,
+        10,
+        100000,
+        'msg/s',
+        'Admission',
+        'Used in Fixed mode. Shared across all workers for this connection; deployment caps and cooldowns still apply.'
+    ),
     minimumRate: field(
         'Minimum allowance',
         10,

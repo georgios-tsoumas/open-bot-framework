@@ -97,4 +97,47 @@ integration('live settings across adaptive workers', () => {
         expect(await redis.zscore(`${base}:admission`, queuedKey)).toBeNull();
         expect(await redis.get(`${base}:model`)).toBe(prior);
     });
+    it('shares a fixed rate across workers, isolates connections and supports returning to adaptive mode', async () => {
+        const config = new ConfigService({ BOT_ADAPTIVE_ENABLED: true });
+        const a = new AdaptiveDelivery(redis, config, prefix),
+            b = new AdaptiveDelivery(peer, config, prefix);
+        const first = item(),
+            base = a.key(first);
+        await redis.set(
+            `${base}:settings`,
+            JSON.stringify({ revision: 1, overrides: { enabled: false, fixedRate: 10 } })
+        );
+        const started = Date.now();
+        const permits = await Promise.all(Array.from({ length: 20 }, (_, i) => (i % 2 ? a : b).acquire(item())));
+        const grants = permits.filter(delay => delay === 0).length;
+        expect(grants).toBeGreaterThanOrEqual(1);
+        expect(grants).toBeLessThanOrEqual(1 + Math.ceil(((Date.now() - started) * 10) / 1000));
+        expect(permits.some(delay => delay > 0)).toBe(true);
+        const other = item('other');
+        await redis.set(
+            `${a.key(other)}:settings`,
+            JSON.stringify({ revision: 1, overrides: { enabled: false, fixedRate: 10 } })
+        );
+        expect(await a.acquire(other)).toBe(0);
+        expect(await redis.get(`${base}:model`)).toBeNull();
+        await redis.set(
+            `${base}:settings`,
+            JSON.stringify({ revision: 2, overrides: { enabled: false, fixedRate: 50 } })
+        );
+        const updated = new AdaptiveDelivery(redis, config, prefix);
+        await redis.hset(`${base}:fixed-budget`, 'stamp', Date.now(), 'tokens', 0);
+        expect(await updated.acquire(item())).toBeLessThanOrEqual(20);
+        await redis.set(
+            `${base}:settings`,
+            JSON.stringify({ revision: 3, overrides: { enabled: true, initialRate: 20 } })
+        );
+        const adaptiveAgain = new AdaptiveDelivery(peer, config, prefix);
+        expect(await adaptiveAgain.acquire(item())).toBe(0);
+        const model = JSON.parse((await redis.get(`${base}:model`))!) as {
+            settingsRevision: number;
+            tuning: { enabled: boolean };
+            rate: number;
+        };
+        expect(model).toMatchObject({ settingsRevision: 3, tuning: { enabled: true }, rate: 20 });
+    });
 });

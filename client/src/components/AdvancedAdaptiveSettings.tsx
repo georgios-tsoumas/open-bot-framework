@@ -146,19 +146,32 @@ export function AdvancedAdaptiveSettings({ botId }: { botId: string }) {
                                 </p>
                             )}
                             <fieldset disabled={busy || !data.editable} className="space-y-5 disabled:opacity-60">
-                                <label className="flex gap-3 text-sm items-center">
-                                    <input
-                                        type="checkbox"
-                                        checked={draft.enabled === true}
-                                        onChange={e => setDraft({ ...draft, enabled: e.target.checked })}
-                                    />
-                                    Enable adaptive throughput for this connection
+                                <label className="block text-sm font-medium" htmlFor="delivery-mode">
+                                    Delivery mode
                                 </label>
+                                <select
+                                    id="delivery-mode"
+                                    className="ops-select"
+                                    value={draft.enabled ? 'adaptive' : 'fixed'}
+                                    onChange={e => setDraft({ ...draft, enabled: e.target.value === 'adaptive' })}
+                                >
+                                    <option value="adaptive">Adaptive</option>
+                                    <option value="fixed">Fixed</option>
+                                </select>
                                 <p className="text-xs text-content-muted">
-                                    Disabling adaptive throughput bypasses its admission control for new sends. Existing
-                                    delivery retries and pending reply observations continue.
+                                    {draft.enabled
+                                        ? 'Adaptive mode learns and adjusts throughput from completed work and failures.'
+                                        : 'Fixed mode uses the rate below, shared across every worker for this connection. Deployment caps, retry cooldowns and conversation ordering remain in effect.'}
                                 </p>
-                                {[...new Set(Object.values(data.fields).map(f => f.group))].map(group => (
+                                {[
+                                    ...new Set(
+                                        Object.entries(data.fields)
+                                            .filter(([key]) =>
+                                                draft.enabled ? key !== 'fixedRate' : key === 'fixedRate'
+                                            )
+                                            .map(([, f]) => f.group)
+                                    )
+                                ].map(group => (
                                     <details
                                         key={group}
                                         className="rounded-lg border border-current/10 p-4"
@@ -167,7 +180,11 @@ export function AdvancedAdaptiveSettings({ botId }: { botId: string }) {
                                         <summary className="cursor-pointer text-sm font-semibold">{group}</summary>
                                         <div className="grid md:grid-cols-2 gap-5 mt-5">
                                             {Object.entries(data.fields)
-                                                .filter(([, f]) => f.group === group)
+                                                .filter(
+                                                    ([key, f]) =>
+                                                        f.group === group &&
+                                                        (draft.enabled ? key !== 'fixedRate' : key === 'fixedRate')
+                                                )
                                                 .map(([key, f]) => (
                                                     <div key={key}>
                                                         <label
@@ -212,7 +229,7 @@ export function AdvancedAdaptiveSettings({ botId }: { botId: string }) {
                                         <ul className="mt-2 space-y-1">
                                             {changes.map(key => (
                                                 <li key={key}>
-                                                    {data.fields[key]?.label || 'Adaptive throughput'}:{' '}
+                                                    {data.fields[key]?.label || 'Adaptive mode'}:{' '}
                                                     {String(data.effective[key])} → {String(draft[key])}
                                                 </li>
                                             ))}

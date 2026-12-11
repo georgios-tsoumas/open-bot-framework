@@ -134,6 +134,10 @@ export class AdaptiveDelivery {
         return model;
     }
 
+    async tuningFor(data: Pick<AdaptiveDispatch, 'botConnectionId' | 'endpoint'>): Promise<AdaptiveTuning> {
+        return this.equilibriumEnabled ? (await this.settings(this.key(data))).values : this.defaults;
+    }
+
     async enabledFor(data: Pick<AdaptiveDispatch, 'botConnectionId' | 'endpoint'>): Promise<boolean> {
         return this.equilibriumEnabled ? (await this.settings(this.key(data))).values.enabled : this.enabled;
     }
@@ -169,7 +173,12 @@ export class AdaptiveDelivery {
         const tuning = this.equilibriumEnabled ? settings.values : this.defaults;
         if (!tuning.enabled) {
             if (data.activity.id) await this.fail(data, true);
-            return 0;
+            if (!this.equilibriumEnabled) return 0;
+            // Fixed mode is a shared per-connection token bucket, never an uncapped bypass.
+            // Existing endpoint cooldowns and optional deployment caps are applied by the worker.
+            return Number(
+                await RedisCommands.reserveEndpoint.execute(this.redis, `${base}:fixed-budget`, tuning.fixedRate, 1)
+            );
         }
         if (!data.activity.id) throw new Error('Adaptive dispatch requires an activity id');
         await this.upgradeBeforeAdmission(base, settings);

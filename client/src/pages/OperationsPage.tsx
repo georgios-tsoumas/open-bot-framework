@@ -201,11 +201,13 @@ export function OperationsPage() {
             </div>
             {data && (!data.adaptiveEnabled || currentBot?.dummy || !conn) && (
                 <div className="ops-notice">
-                    {!data.adaptiveEnabled
-                        ? 'Adaptive throughput is disabled. Fleet metrics remain available.'
-                        : currentBot?.dummy
-                          ? 'This connection uses the built-in dummy responder and bypasses adaptive dispatch.'
-                          : 'No adaptive samples for this connection yet. History begins when it receives traffic.'}
+                    {data.deliveryMode === 'fixed'
+                        ? `Fixed throughput: ${data.fixedRate} msg/s shared across workers. Automatic adaptation is off; deployment caps and cooldowns still apply.`
+                        : !data.adaptiveEnabled
+                          ? 'Adaptive throughput is disabled. The deployment rate limit applies; 0 means no static cap.'
+                          : currentBot?.dummy
+                            ? 'This connection uses the built-in dummy responder and bypasses adaptive dispatch.'
+                            : 'No adaptive samples for this connection yet. History begins when it receives traffic.'}
                 </div>
             )}
             {data?.selectedBotId && <AdvancedAdaptiveSettings key={data.selectedBotId} botId={data.selectedBotId} />}
@@ -259,62 +261,82 @@ export function OperationsPage() {
                     </div>
                     <div className="flex items-center gap-2 mt-5">
                         <span className="ops-pill text-primary-500 capitalize">
-                            {controllerStale ? 'No fresh sample' : human(conn?.mode)}
+                            {data?.deliveryMode === 'fixed'
+                                ? 'Fixed'
+                                : controllerStale
+                                  ? 'No fresh sample'
+                                  : human(conn?.mode)}
                         </span>
-                        {conn?.drainRequired === true && (
+                        {data?.deliveryMode !== 'fixed' && conn?.drainRequired === true && (
                             <span className="ops-pill text-amber-600 dark:text-amber-400">Draining</span>
                         )}
                     </div>
-                    <p className="text-sm font-medium mt-4 capitalize">{human(conn?.reason)}</p>
-                    <p className="text-xs text-content-muted mt-2 leading-relaxed">
-                        {controllerStale
-                            ? 'Waiting for a fresh controller observation.'
-                            : conn?.drainRequired
-                              ? 'Holding upward probes until excess pending work clears.'
-                              : conn?.growthAllowed
-                                ? 'Fresh evidence permits a throughput probe.'
-                                : 'Collecting evidence before allowing more traffic.'}
+                    <p className="text-sm font-medium mt-4 capitalize">
+                        {data?.deliveryMode === 'fixed' ? `${data.fixedRate} msg/s configured` : human(conn?.reason)}
                     </p>
-                    <dl className="mt-5 space-y-3 text-xs">
-                        <div className="flex justify-between">
-                            <dt className="text-content-muted">
-                                {conn?.controller === 'equilibrium'
-                                    ? 'Learned healthy average'
-                                    : `Verified capacity ${healthyProof ? '' : '(expired / absent)'}`}
-                            </dt>
-                            <dd className="font-mono">
-                                {metric(conn?.controller === 'equilibrium' ? conn?.healthyAverage : conn?.verifiedRate)}{' '}
-                                /s
-                            </dd>
-                        </div>
-                        <div className="flex justify-between">
-                            <dt className="text-content-muted">
-                                {conn?.controller === 'equilibrium'
-                                    ? 'Learned reply baseline (ms)'
-                                    : 'Consecutive pressure warnings'}
-                            </dt>
-                            <dd className="font-mono">
-                                {metric(
-                                    conn?.controller === 'equilibrium' ? conn?.learnedReplyMs : conn?.warningWindows,
-                                    0
-                                )}
-                            </dd>
-                        </div>
-                        <div className="flex justify-between">
-                            <dt className="text-content-muted">
-                                {conn?.controller === 'equilibrium' ? 'Recovery confirmations' : 'Drain confirmations'}
-                            </dt>
-                            <dd className="font-mono">{metric(conn?.drainWindows, 0)} / 2</dd>
-                        </div>
-                        <div className="flex justify-between">
-                            <dt className="text-content-muted">Growth hold remaining</dt>
-                            <dd className="font-mono">
-                                {metric(conn ? Math.max(0, Number(conn.holdUntil) - displayNow) / 1000 : null)}s
-                            </dd>
-                        </div>
-                    </dl>
+                    <p className="text-xs text-content-muted mt-2 leading-relaxed">
+                        {data?.deliveryMode === 'fixed'
+                            ? 'Automatic probes and rate adaptation are disabled. Learning history is retained for returning to Adaptive mode.'
+                            : controllerStale
+                              ? 'Waiting for a fresh controller observation.'
+                              : conn?.drainRequired
+                                ? 'Holding upward probes until excess pending work clears.'
+                                : conn?.growthAllowed
+                                  ? 'Fresh evidence permits a throughput probe.'
+                                  : 'Collecting evidence before allowing more traffic.'}
+                    </p>
+                    {data?.deliveryMode !== 'fixed' && (
+                        <dl className="mt-5 space-y-3 text-xs">
+                            <div className="flex justify-between">
+                                <dt className="text-content-muted">
+                                    {conn?.controller === 'equilibrium'
+                                        ? 'Learned healthy average'
+                                        : `Verified capacity ${healthyProof ? '' : '(expired / absent)'}`}
+                                </dt>
+                                <dd className="font-mono">
+                                    {metric(
+                                        conn?.controller === 'equilibrium' ? conn?.healthyAverage : conn?.verifiedRate
+                                    )}{' '}
+                                    /s
+                                </dd>
+                            </div>
+                            <div className="flex justify-between">
+                                <dt className="text-content-muted">
+                                    {conn?.controller === 'equilibrium'
+                                        ? 'Learned reply baseline (ms)'
+                                        : 'Consecutive pressure warnings'}
+                                </dt>
+                                <dd className="font-mono">
+                                    {metric(
+                                        conn?.controller === 'equilibrium'
+                                            ? conn?.learnedReplyMs
+                                            : conn?.warningWindows,
+                                        0
+                                    )}
+                                </dd>
+                            </div>
+                            <div className="flex justify-between">
+                                <dt className="text-content-muted">
+                                    {conn?.controller === 'equilibrium'
+                                        ? 'Recovery confirmations'
+                                        : 'Drain confirmations'}
+                                </dt>
+                                <dd className="font-mono">{metric(conn?.drainWindows, 0)} / 2</dd>
+                            </div>
+                            <div className="flex justify-between">
+                                <dt className="text-content-muted">Growth hold remaining</dt>
+                                <dd className="font-mono">
+                                    {metric(conn ? Math.max(0, Number(conn.holdUntil) - displayNow) / 1000 : null)}s
+                                </dd>
+                            </div>
+                        </dl>
+                    )}
                     <div className="mt-auto pt-5 text-[11px] text-content-muted">
-                        {conn ? `Observed ${timeLabel(conn.at)}` : 'No controller observation yet'}
+                        {data?.deliveryMode === 'fixed'
+                            ? 'Showing current saved configuration'
+                            : conn
+                              ? `Observed ${timeLabel(conn.at)}`
+                              : 'No controller observation yet'}
                     </div>
                 </section>
             </div>

@@ -133,4 +133,28 @@ integration('bounded dashboard history on shared Redis', () => {
         expect(result.connection.history.length).toBeLessThanOrEqual(61);
         expect(result.connection.history.length).toBeGreaterThan(58);
     });
+    it('uses saved enablement before traffic and ignores stale historical mode flags', async () => {
+        const config = new ConfigService({ BOT_ADAPTIVE_ENABLED: 'false', DISPATCH_PREFIX: prefix });
+        const create = () =>
+            new DashboardService(
+                redis,
+                { find: () => Promise.resolve([bot]) } as unknown as Repository<OpenBot>,
+                config,
+                { enabled: false } as StackHealthService,
+                {} as DrainStateService
+            );
+        await redis.set(`${base}:settings`, JSON.stringify({ revision: 1, overrides: { enabled: true } }));
+        const enabled = await create().read(bot.id, 15);
+        expect(enabled.adaptiveEnabled).toBe(true);
+        expect(enabled.deliveryMode).toBe('adaptive');
+        expect(enabled.connection.latest).toBeNull();
+        await redis.xadd(`${base}:history`, '*', 'data', JSON.stringify({ at: Date.now(), adaptiveEnabled: true }));
+        await redis.set(
+            `${base}:settings`,
+            JSON.stringify({ revision: 2, overrides: { enabled: false, fixedRate: 30 } })
+        );
+        const fixed = await create().read(bot.id, 15);
+        expect(fixed).toMatchObject({ adaptiveEnabled: false, deliveryMode: 'fixed', fixedRate: 30 });
+        expect(fixed.connection.latest?.adaptiveEnabled).toBe(true);
+    });
 });

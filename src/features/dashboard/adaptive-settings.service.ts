@@ -100,6 +100,7 @@ export class AdaptiveSettingsService implements OnModuleInit, OnModuleDestroy {
             editable: this.adaptive.strategy === 'equilibrium' && this.addressable(bot),
             restartOnly: {
                 strategy: this.adaptive.strategy,
+                deploymentEndpointRate: Number(this.config.get('BOT_DISPATCH_RATE_PER_SECOND') ?? 0),
                 observationWindowMs: this.adaptive.windowMs,
                 retentionMs: this.adaptive.retentionMs
             },

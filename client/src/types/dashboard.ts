@@ -3,6 +3,8 @@ export interface OperationsData {
     sampledAt: number;
     retentionMinutes: number;
     adaptiveEnabled: boolean;
+    deliveryMode?: 'adaptive' | 'fixed' | 'deployment' | 'dummy';
+    fixedRate?: number | null;
     stackMode: boolean;
     bots: { id: string; handle: string; dummy: boolean }[];
     selectedBotId: string | null;
