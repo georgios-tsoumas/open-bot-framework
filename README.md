@@ -507,25 +507,27 @@ Rate-limit counters live in Redis, so limits hold across replicas.
 </details>
 
 <details>
-<summary><strong>Experimental adaptive delivery</strong></summary>
+<summary><strong>Adaptive delivery</strong></summary>
 
 | Variable | Default | Description |
 | --- | --- | --- |
 | `BOT_ADAPTIVE_ENABLED` | `false` | Enables learned per-connection rate control. Replaces the static rate cap when on. |
-| `BOT_ADAPTIVE_STRATEGY` | `errors` | `errors` (error-boundary discovery) or `latency` (previous latency-retreat policy). |
+| `BOT_ADAPTIVE_STRATEGY` | `equilibrium` | Learned healthy average with demand-driven recovery. `errors` and `latency` explicitly select legacy policies. |
 | `BOT_ADAPTIVE_MIN_RATE` | `10` | Minimum adaptive allowance per bot connection, shared across replicas. May be raised, but cannot be below 10 messages/sec. |
 | `BOT_ADAPTIVE_INITIAL_RATE` | `10` | Starting probe rate per bot connection; raised to the minimum if configured lower. |
 | `BOT_ADAPTIVE_GUARD_ENABLED` | `true` | Includes reply-pressure protection and recovery in adaptive `errors` mode. Set `false` for the previous error-only policy. |
-| `BOT_ADAPTIVE_SLOW_REPLY_GRACE_MS` | `15000` | Age warning for pending replies; does not classify them as failures. |
+| `BOT_ADAPTIVE_SLOW_REPLY_GRACE_MS` | `15000` | Legacy `errors` policy age warning; does not classify replies as failures. |
 | `BOT_ADAPTIVE_REPLY_TIMEOUT_MS` | `30000` | Deadline for a missing actual bot reply. |
-| `BOT_ADAPTIVE_CAPACITY_TTL_MS` | `300000` | Lifetime of recently demonstrated capacity; quiet traffic cannot renew it. |
+| `BOT_ADAPTIVE_CAPACITY_TTL_MS` | `300000` | Legacy `errors` policy lifetime of recently demonstrated capacity. |
 | `DISPATCH_ELASTIC_ENABLED` | `false` | Elastic worker slots between `DISPATCH_CONCURRENCY` and `DISPATCH_MAX_CONCURRENCY`. |
 | `DISPATCH_MAX_CONCURRENCY` | `max(DISPATCH_CONCURRENCY, 64)` | Upper bound for elastic slots. |
 | `DISPATCH_WORKER_RSS_LIMIT_MB` | `256` | Worker memory pressure threshold for elastic scaling. |
 
 Adaptive allowance never falls below **10 messages/sec per bot connection** by default, including failure backoff, reply-pressure retreats, quiet-traffic revalidation, and the legacy latency policy. Existing Redis models below the floor are repaired automatically without clearing learned history. The floor limits throttling; it neither guarantees 10 replies/sec nor forces traffic without demand. It also means adaptive rate control cannot protect a bot by pacing below that minimum; pending limits, retry backoff, and cooldowns still apply. Use the same `BOT_ADAPTIVE_MIN_RATE` on every replica.
 
-Set only `BOT_ADAPTIVE_ENABLED=true` to activate adaptive delivery with these code defaults; additional adaptive environment variables are optional overrides. Exploration and recovery steps are at most 25%, limited further by a budget for extra outstanding replies; both require fresh healthy evidence. Small probes retain statistical evidence, and quiet traffic retains recent demonstrated capacity. A learned reply-age distribution distinguishes expected slow LLM replies from an excess of pending replies, alongside the 15-second warning grace. Neither shortens the 30-second reply deadline. Elastic worker slots remain a separate opt-in.
+Set only `BOT_ADAPTIVE_ENABLED=true` to activate the default equilibrium policy; no experimental flag is required. Recovery uses queued demand to size 10–40% steps toward the demonstrated healthy average; exploration beyond it uses 1–25% steps. Each further increase needs fresh completed replies from work admitted after the previous increase. Delay changes make bounded corrections, and sparse traffic does not erase the reference. Missing replies become failures only at the 30-second deadline. Elastic worker slots remain a separate opt-in.
+
+Existing Redis models upgrade in place, preserving counters, pending correlation, the shared admission budget and usable learning. Use one strategy across the entire worker fleet. Drain/stop old workers before starting the new version: simultaneous old and new policy writers are not supported. See [policy, migration and release checks](docs/equilibrium-delivery.md).
 
 The remaining `BOT_ADAPTIVE_*` tuning variables are listed in [`.env.example`](.env.example) and explained in [docs/adaptive-bot-delivery.md](docs/adaptive-bot-delivery.md). See [measured recovery gains and tradeoffs](docs/careful-adaptive-delivery.md#recovery-verification-on-2026-12-10), including the slower all-LLM initial ramp and remaining first-burst losses.
 

@@ -58,6 +58,7 @@ export interface ReplyGuardState {
     revalidations: number;
 }
 export interface AdaptiveModel {
+    equilibrium?: import('./equilibrium-policy').EquilibriumState;
     /** Configured per-connection admission floor; older policy fixtures may omit it. */
     minimumRate?: number;
     recovery?: RecoveryState;

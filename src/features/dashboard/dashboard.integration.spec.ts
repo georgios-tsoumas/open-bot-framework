@@ -60,7 +60,11 @@ integration('bounded dashboard history on shared Redis', () => {
         async initialRate => {
             adaptive = new AdaptiveDelivery(
                 redis,
-                new ConfigService({ BOT_ADAPTIVE_ENABLED: 'true', BOT_ADAPTIVE_INITIAL_RATE: initialRate }),
+                new ConfigService({
+                    BOT_ADAPTIVE_ENABLED: 'true',
+                    BOT_ADAPTIVE_STRATEGY: 'errors',
+                    BOT_ADAPTIVE_INITIAL_RATE: initialRate
+                }),
                 prefix
             );
             const request = {

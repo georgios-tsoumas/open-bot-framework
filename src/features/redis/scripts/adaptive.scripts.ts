@@ -36,7 +36,7 @@ local function finish(marker,key,outcome,latency)
     if rawModel then
       local model=cjson.decode(rawModel)
       local p=model.errorProbe or {generation=0,lastLossGeneration=-1,changedWindow=-1,healthyWindows=0,messages=0,settling=0,retreats=0}
-      if marker.generation > p.lastLossGeneration then
+      if not model.equilibrium and marker.generation > p.lastLossGeneration then
         local target=math.max(model.minimumRate or 10,math.min(model.rate,marker.allowance*(1-marker.lossBackoff/100)))
         if target <= model.rate then
           local t=redis.call('TIME'); local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000)
@@ -80,6 +80,7 @@ export const reserveAdaptive = `${clock}${finish}
           end
           local raw=redis.call('GET',KEYS[1]); if not raw then raw=ARGV[1]; redis.call('SET',KEYS[1],raw,'PX',ARGV[5]) end
           local model=cjson.decode(raw)
+          local outage=model.equilibrium and model.equilibrium.mode=='outage'
           -- Reconcile persisted models before issuing a permit. The floor is shared,
           -- not multiplied by workers, and does not add burst tokens.
           local minimum=cjson.decode(ARGV[1]).minimumRate or 10
@@ -106,7 +107,7 @@ export const reserveAdaptive = `${clock}${finish}
             lease=math.min(lease,deadline)
           end
           if not redis.call('ZSCORE',admission,KEYS[3]) then
-            if redis.call('ZCARD',admission)>=tonumber(ARGV[7]) then return 100 end
+            if redis.call('ZCARD',admission)>=tonumber(ARGV[7]) then return outage and -1 or 100 end
             local ticket=redis.call('HINCRBY',KEYS[2],'admissionSequence',1)
             redis.call('ZADD',admission,ticket,KEYS[3])
           end
@@ -119,14 +120,18 @@ export const reserveAdaptive = `${clock}${finish}
           if head and (not headLease or headLease<=now) then
             redis.call('ZREM',admission,head); redis.call('ZREM',leases,head); return 1
           end
-          if model.errorProbe and model.errorProbe.cooldownUntil and now<model.errorProbe.cooldownUntil then
+          if not model.equilibrium and model.errorProbe and model.errorProbe.cooldownUntil and now<model.errorProbe.cooldownUntil then
             return math.max(1,math.ceil(model.errorProbe.cooldownUntil-now))
           end
-          if redis.call('ZCARD',ARGV[2]..':pending') >= tonumber(ARGV[7]) then return 100 end
+          if redis.call('ZCARD',ARGV[2]..':pending') >= tonumber(ARGV[7]) then return outage and -1 or 100 end
           local stamp=tonumber(redis.call('HGET',KEYS[2],'stamp') or now)
           local tokens=math.min(1,tonumber(redis.call('HGET',KEYS[2],'tokens') or '1')+math.max(0,now-stamp)*model.rate/1000)
           local rank=redis.call('ZRANK',admission,KEYS[3])
           if rank>0 or tokens<1 then
+            if outage then
+              redis.call('ZREM',admission,KEYS[3]); redis.call('ZREM',leases,KEYS[3])
+              return -1
+            end
             redis.call('HSET',KEYS[2],'stamp',now,'tokens',tokens)
             redis.call('HINCRBY',KEYS[2],'denied',1); redis.call('PEXPIRE',KEYS[2],ARGV[5])
             return math.max(1,math.min(250,math.ceil((rank+1-tokens)*1000/model.rate)))

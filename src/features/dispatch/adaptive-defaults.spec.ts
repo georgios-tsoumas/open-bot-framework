@@ -8,7 +8,8 @@ const controller = (values: Record<string, unknown> = {}) =>
 it('enables guarded recovery with only BOT_ADAPTIVE_ENABLED', () => {
     const adaptive = controller({ BOT_ADAPTIVE_ENABLED: 'true' });
     expect(adaptive.enabled).toBe(true);
-    expect(adaptive.strategy).toBe('errors');
+    expect(adaptive.strategy).toBe('equilibrium');
+    expect(adaptive.equilibriumEnabled).toBe(true);
     expect(adaptive.guardEnabled).toBe(true);
     expect(adaptive.initialRate).toBe(10);
     expect(adaptive.minimumRate).toBe(10);
@@ -24,8 +25,18 @@ it('keeps adaptive delivery and its guard inactive without the opt-in flag', () 
     expect(controller({ BOT_ADAPTIVE_GUARD_ENABLED: 'true' }).guardEnabled).toBe(false);
 });
 
+it('does not require or obey the obsolete experimental flag', () => {
+    expect(
+        controller({ BOT_ADAPTIVE_ENABLED: 'true', BOT_ADAPTIVE_EQUILIBRIUM_EXPERIMENT: 'false' }).equilibriumEnabled
+    ).toBe(true);
+});
+
 it('preserves explicit error-only and legacy latency rollback settings', () => {
-    const errorOnly = controller({ BOT_ADAPTIVE_ENABLED: 'true', BOT_ADAPTIVE_GUARD_ENABLED: 'false' });
+    const errorOnly = controller({
+        BOT_ADAPTIVE_ENABLED: 'true',
+        BOT_ADAPTIVE_STRATEGY: 'errors',
+        BOT_ADAPTIVE_GUARD_ENABLED: 'false'
+    });
     expect(errorOnly.enabled).toBe(true);
     expect(errorOnly.guardEnabled).toBe(false);
     const legacy = controller({ BOT_ADAPTIVE_ENABLED: 'true', BOT_ADAPTIVE_STRATEGY: 'latency' });

@@ -82,12 +82,17 @@ export function connectionSample(
         }
     }
     const seconds = (3 * windowMs) / 1000;
-    const g = model.guard;
-    const r = model.recovery;
+    const e = model.equilibrium;
+    const g = e ? undefined : model.guard;
+    const r = e ? undefined : model.recovery;
     return {
         at: now,
         controllerAt: (g?.lastWindow ?? model.lastWindow) >= 0 ? (g?.lastWindow ?? model.lastWindow) * windowMs : null,
         allowance: model.rate,
+        controller: e ? 'equilibrium' : 'legacy',
+        healthyAverage: e?.healthyRate ?? null,
+        learnedReplyMs: e?.baselineMs ?? null,
+        recentReplyMs: e?.recentMs ?? null,
         sent: measured ? (totals.sent || 0) / seconds : null,
         completed: measured ? ok / seconds : null,
         failed: measured ? (totals.failed || 0) / seconds : null,
@@ -109,18 +114,23 @@ export function connectionSample(
         freshExpectedSlow: r?.expectedSlowPending ?? null,
         freshObservedSlow: r?.observedSlowPending ?? null,
         drainRequired: r?.drainRequired ?? false,
-        drainWindows: r?.drainHealthyWindows ?? 0,
-        growthAllowed: g?.growthAllowed ?? false,
+        drainWindows: e?.outageHealthyWindows ?? r?.drainHealthyWindows ?? 0,
+        growthAllowed: e
+            ? e.mode !== 'outage' &&
+              now >= e.holdUntil &&
+              !!e.healthySince &&
+              e.lastSampleWindow > (e.lastGrowthWindow ?? -1)
+            : (g?.growthAllowed ?? false),
         warningWindows: g?.warningWindows ?? 0,
-        holdUntil: g?.holdUntil ?? 0,
+        holdUntil: e?.holdUntil ?? g?.holdUntil ?? 0,
         verifiedRate: r?.verifiedRate ?? null,
         verifiedAt: r?.verifiedAt ?? null,
         proofTtlMs: r?.capacityTtlMs ?? null,
         probeBudget: r?.probeBudget ?? null,
         probeExposure: r?.probeExposure ?? null,
         feedbackHorizonMs: r?.feedbackHorizonMs ?? null,
-        mode: r?.mode ?? 'learning',
+        mode: e?.mode ?? r?.mode ?? 'learning',
         reason: model.reason,
-        reductions: (g?.retreats || 0) + (model.errorProbe?.retreats || 0)
+        reductions: e ? null : (g?.retreats || 0) + (model.errorProbe?.retreats || 0)
     };
 }

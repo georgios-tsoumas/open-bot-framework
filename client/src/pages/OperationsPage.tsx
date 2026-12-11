@@ -276,16 +276,32 @@ export function OperationsPage() {
                     <dl className="mt-5 space-y-3 text-xs">
                         <div className="flex justify-between">
                             <dt className="text-content-muted">
-                                Verified capacity {healthyProof ? '' : '(expired / absent)'}
+                                {conn?.controller === 'equilibrium'
+                                    ? 'Learned healthy average'
+                                    : `Verified capacity ${healthyProof ? '' : '(expired / absent)'}`}
                             </dt>
-                            <dd className="font-mono">{metric(conn?.verifiedRate)} /s</dd>
+                            <dd className="font-mono">
+                                {metric(conn?.controller === 'equilibrium' ? conn?.healthyAverage : conn?.verifiedRate)}{' '}
+                                /s
+                            </dd>
                         </div>
                         <div className="flex justify-between">
-                            <dt className="text-content-muted">Consecutive pressure warnings</dt>
-                            <dd className="font-mono">{metric(conn?.warningWindows, 0)}</dd>
+                            <dt className="text-content-muted">
+                                {conn?.controller === 'equilibrium'
+                                    ? 'Learned reply baseline (ms)'
+                                    : 'Consecutive pressure warnings'}
+                            </dt>
+                            <dd className="font-mono">
+                                {metric(
+                                    conn?.controller === 'equilibrium' ? conn?.learnedReplyMs : conn?.warningWindows,
+                                    0
+                                )}
+                            </dd>
                         </div>
                         <div className="flex justify-between">
-                            <dt className="text-content-muted">Drain confirmations</dt>
+                            <dt className="text-content-muted">
+                                {conn?.controller === 'equilibrium' ? 'Recovery confirmations' : 'Drain confirmations'}
+                            </dt>
                             <dd className="font-mono">{metric(conn?.drainWindows, 0)} / 2</dd>
                         </div>
                         <div className="flex justify-between">
@@ -315,7 +331,11 @@ export function OperationsPage() {
                 <MetricChart
                     {...chart}
                     title="Backpressure & slow replies"
-                    description="Expected slow work comes from the learned healthy profile. Excess work can hold growth or trigger a retreat."
+                    description={
+                        conn?.controller === 'equilibrium'
+                            ? 'Queued demand sizes recovery steps; fresh completed replies are required before increasing again.'
+                            : 'Expected slow work comes from the learned healthy profile. Excess work can hold growth or trigger a retreat.'
+                    }
                     data={history}
                     unit="requests"
                     series={[
@@ -327,7 +347,7 @@ export function OperationsPage() {
                 <MetricChart
                     {...chart}
                     title="Replies still in flight"
-                    description="Outstanding correlated replies and exposure during a probe. Neither is counted as failure before its deadline."
+                    description="Outstanding correlated replies are not failures before their deadline. Exposure estimates are available for the legacy controller."
                     data={history}
                     unit="requests"
                     series={[

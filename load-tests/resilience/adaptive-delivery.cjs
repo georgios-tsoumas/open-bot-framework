@@ -11,6 +11,9 @@ const Redis = require('ioredis');
 const WebSocket = require('ws');
 const { createTestKafka } = require('./test-kafka.cjs');
 const { SilentOverload, profileFromEnv } = require('./silent-overload.cjs');
+const { ReplicaFleet } = require('./replica-fleet.cjs');
+const { botBehavior } = require('./fresh-demand-profile.cjs');
+const { runFreshDemand } = require('./fresh-demand-client.cjs');
 const { TailOverload } = require('./tail-overload.cjs');
 const { fiveMinutePhases, rollercoasterPhases, validateSchedule, phaseAt } = require('./load-schedule.cjs');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -55,6 +58,15 @@ async function scenario(name, options, output) {
         timers.add(timer);
     };
     const botToken = jwt.sign({ sub: 'emulated-bot' }, { expiresIn: 3600 });
+    const fleetOutstanding = new Set();
+    const fleet = options.fleetLoss
+        ? new ReplicaFleet(botToken, e => {
+              events.push({ ...e, event: e.type });
+              if (['reply', 'dropped', 'callback-error'].includes(e.type) && fleetOutstanding.delete(e.id)) active--;
+              if (e.type === 'dropped') dropped++;
+              if (e.type === 'callback-error' || (e.type === 'reply' && e.status >= 300)) callbackErrors++;
+          })
+        : null;
     const bot = http.createServer(async (req, res) => {
         if (req.url === '/health') {
             if (tailOverload) {
@@ -81,6 +93,42 @@ async function scenario(name, options, output) {
             received++;
             active++;
             peak = Math.max(peak, active);
+            const fresh = options.freshDemand ? botBehavior(a.channelData.emulation, age, options.recoveryPhase) : null;
+            if (fresh?.fault === '502') {
+                rejected++;
+                active--;
+                events.push({
+                    event: 'injected-http-failure',
+                    at: now,
+                    id: a.id,
+                    fault: '502',
+                    flow: fresh.flow,
+                    trace: a.channelData.emulation.trace,
+                    probability: fresh.probability
+                });
+                res.writeHead(502).end('{}');
+                return;
+            }
+            if (fleet) {
+                fleetOutstanding.add(a.id);
+                events.push({
+                    event: 'received',
+                    at: now,
+                    id: a.id,
+                    active,
+                    arrivalRate: arrivals.length,
+                    replyMs: 8000
+                });
+                const status = await fleet.dispatch(a);
+                if (status === 200) events.push({ event: 'ack', at: Date.now(), id: a.id });
+                else {
+                    rejected++;
+                    if (fleetOutstanding.delete(a.id)) active--;
+                    events.push({ event: 'injected-http-failure', at: Date.now(), id: a.id, fault: String(status) });
+                }
+                res.writeHead(status).end('{}');
+                return;
+            }
             const boundaryCapacity = options.kind === 'error-boundary' && age >= 35 && age < 55 ? 16 : options.capacity;
             if (options.kind === 'error-boundary' && arrivals.length > boundaryCapacity) {
                 rejected++;
@@ -95,11 +143,31 @@ async function scenario(name, options, output) {
                 res.writeHead(502).end('{}');
                 return;
             }
+            if (
+                options.fault &&
+                age >= options.fault.start &&
+                age < options.fault.end &&
+                ['502', '503', '429', 'reset'].includes(options.fault.kind)
+            ) {
+                rejected++;
+                active--;
+                events.push({ event: 'injected-http-failure', at: now, id: a.id, fault: options.fault.kind });
+                if (options.fault.kind === 'reset') req.socket.destroy();
+                else {
+                    if (options.fault.kind === '429') res.setHeader('retry-after', '2');
+                    res.writeHead(Number(options.fault.kind)).end('{}');
+                }
+                return;
+            }
             const overload = options.kind === 'drop' && age >= 15 && age < 40 && arrivals.length > options.capacity;
             const silent = silentOverload?.observe(arrivals.length);
             const llm = !!options.llmEvery && received % options.llmEvery === options.llmEvery - 1;
             const tail = tailOverload?.receive(now, { llm });
-            const shouldDrop = !llm && (silent ? silent.shouldDrop : overload && received % 2 === 0);
+            const injected = options.fault && age >= options.fault.start && age < options.fault.end;
+            const shouldDrop =
+                fresh?.fault === 'silent' ||
+                (injected && options.fault.kind === 'silent' && received % 100 < (options.fault.percent ?? 100)) ||
+                (!llm && (silent ? silent.shouldDrop : overload && received % 2 === 0));
             const normalReplyMs = silent
                 ? silent.replyMs
                 : ['error-boundary', 'healthy-jitter'].includes(options.kind)
@@ -109,11 +177,21 @@ async function scenario(name, options, output) {
                     : options.kind === 'slow'
                       ? options.replyMs + Math.max(0, active - options.capacity) * 90
                       : options.replyMs;
-            const replyMs = tail
-                ? tail.replyMs
-                : llm
-                  ? Math.max(normalReplyMs, 10000 + (received % 3) * 1000)
-                  : normalReplyMs;
+            const replyMs = fresh
+                ? fresh.replyMs
+                : options.meanDrift
+                  ? received % 20 === 0
+                      ? 200
+                      : age >= 60 && age < 150
+                        ? 10000
+                        : 8000
+                  : options.replyDelays && age >= (options.replyDelaysStart || 0)
+                    ? options.replyDelays[received % options.replyDelays.length]
+                    : tail
+                      ? tail.replyMs
+                      : llm
+                        ? Math.max(normalReplyMs, 10000 + (received % 3) * 1000)
+                        : normalReplyMs;
             events.push({
                 event: 'received',
                 at: now,
@@ -123,6 +201,9 @@ async function scenario(name, options, output) {
                 replyMs,
                 shouldDrop,
                 llm,
+                ...(fresh
+                    ? { flow: fresh.flow, trace: a.channelData.emulation.trace, probability: fresh.probability }
+                    : {}),
                 ...(tail ? { tail: tail.tail, deepTail: tail.deepTail } : {}),
                 ...(silent ? { lossFraction: silent.lossFraction, tail: silent.tail } : {})
             });
@@ -143,7 +224,7 @@ async function scenario(name, options, output) {
                     () => {
                         active--;
                     },
-                    silent ? replyMs : options.replyMs
+                    silent || fresh ? replyMs : options.replyMs
                 );
                 return;
             }
@@ -208,7 +289,7 @@ async function scenario(name, options, output) {
             child.on('message', value => {
                 if (value.type === 'ready') {
                     clearTimeout(timer);
-                    resolve(value);
+                    resolve({ ...value, child });
                 }
             });
         });
@@ -216,6 +297,7 @@ async function scenario(name, options, output) {
     let observer;
     try {
         await redis.ping();
+        if (fleet) await fleet.start();
         kafka = await createTestKafka(options.partitions || 8);
         const env = {
             ...kafka.env,
@@ -230,14 +312,15 @@ async function scenario(name, options, output) {
             DISPATCH_CONCURRENCY: String(options.workers || 1),
             DISPATCH_MAX_CONCURRENCY: '12',
             DISPATCH_BUFFER_SIZE: '256',
-            DISPATCH_SEND_TIMEOUT_MS: '20000',
+            DISPATCH_SEND_TIMEOUT_MS: String(options.dispatchTimeoutMs || 20000),
             BOT_HTTP_TIMEOUT_MS: '10000',
             SHUTDOWN_DRAIN_MS: '0',
             SOCKET_PORT: '0',
+            ...(options.freshDemand ? { MAX_WS_CONNECTIONS: '6000' } : {}),
             JWT_EXPIRATION_SECONDS: '3600',
             BOT_ADAPTIVE_ENABLED: options.adaptive ? 'true' : 'false',
             DISPATCH_ELASTIC_ENABLED: options.adaptive && !options.workers ? 'true' : 'false',
-            BOT_ADAPTIVE_STRATEGY: process.env.TEST_ADAPTIVE_STRATEGY || 'errors',
+            ...(options.equilibrium || options.defaultAdaptive ? {} : { BOT_ADAPTIVE_STRATEGY: process.env.TEST_ADAPTIVE_STRATEGY || 'errors' }),
             BOT_ADAPTIVE_GUARD_ENABLED: process.env.TEST_ADAPTIVE_GUARD_ENABLED || 'true',
             BOT_ADAPTIVE_INITIAL_RATE: String(options.initialRate || 8),
             BOT_ADAPTIVE_WINDOW_MS: String(options.windowMs || 1000),
@@ -246,12 +329,32 @@ async function scenario(name, options, output) {
             DISPATCH_WORKER_RSS_LIMIT_MB: '384',
             BOT_DISPATCH_RATE_PER_SECOND: '0'
         };
+        if (options.defaultAdaptive) {
+            for (const key of Object.keys(env)) if (key.startsWith('BOT_ADAPTIVE_') && key !== 'BOT_ADAPTIVE_ENABLED') delete env[key];
+            // Fixtures must prove the shipped defaults, not inherited shell settings.
+            for (const key of Object.keys(process.env)) if (key.startsWith('BOT_ADAPTIVE_')) delete process.env[key];
+        }
         const gateway = await spawn('gateway', env);
         const api = await spawn('api', { ...env, TEST_GATEWAY_URL: gateway.wsUrl });
         allowed.add(api.url);
         const workers = await Promise.all(
             Array.from({ length: options.workerReplicas || 2 }, () => spawn('worker', env))
         );
+        if (options.scaleWorkersAt !== undefined) schedule(() => {
+            void Promise.all([spawn('worker', env), spawn('worker', env)]).then(added => {
+                workers.push(...added);
+                events.push({ event: 'workers-scaled', at: Date.now(), workers: workers.length });
+            }).catch(error => events.push({ event: 'topology-error', message: error.message }));
+        }, options.scaleWorkersAt * 1000);
+        if (options.restartWorkerAt !== undefined) schedule(() => {
+            const removed = workers.shift();
+            events.push({ event: 'worker-killed', at: Date.now(), pid: removed.child.pid });
+            removed.child.kill('SIGKILL');
+            void spawn('worker', env).then(replacement => {
+                workers.push(replacement);
+                events.push({ event: 'worker-restarted', at: Date.now(), workers: workers.length });
+            }).catch(error => events.push({ event: 'topology-error', message: error.message }));
+        }, options.restartWorkerAt * 1000);
         const openClient = async () => {
             const conv = `adaptive-${randomUUID()}`,
                 token = jwt.sign({ bot: name, site: 'test', conv }, { expiresIn: 3600 });
@@ -268,10 +371,11 @@ async function scenario(name, options, output) {
             });
             return { conv, token, replies, ws };
         };
-        const clients =
-            options.rampSeconds || options.loadPhases
-                ? Array.from({ length: options.users || 20 }, () => null)
-                : await Promise.all(Array.from({ length: options.users || 20 }, openClient));
+        const clients = options.freshDemand
+            ? []
+            : options.rampSeconds || options.loadPhases
+              ? Array.from({ length: options.users || 20 }, () => null)
+              : await Promise.all(Array.from({ length: options.users || 20 }, openClient));
         // Match workload phase within Redis observation windows for paired cold-start comparisons.
         if (options.windowPhaseMs !== undefined) {
             const time = await redis.time();
@@ -281,6 +385,7 @@ async function scenario(name, options, output) {
         }
         let polling = false;
         let lastPhase = null;
+        let lastFreshReport = -10;
         observer = setInterval(() => {
             if (polling) return;
             polling = true;
@@ -337,6 +442,23 @@ async function scenario(name, options, output) {
                     received,
                     dropped
                 });
+                if (options.freshDemand && elapsedSeconds - lastFreshReport >= 10) {
+                    lastFreshReport = elapsedSeconds;
+                    console.log(
+                        JSON.stringify({
+                            event: 'fresh-progress',
+                            seconds: elapsedSeconds,
+                            offered: events.filter(e => e.event === 'offered').length,
+                            received,
+                            dropped,
+                            rejected,
+                            rate: models[0]?.rate,
+                            healthyAverage: models[0]?.equilibrium?.healthyRate,
+                            mode: models[0]?.equilibrium?.mode,
+                            reason: models[0]?.reason
+                        })
+                    );
+                }
             })()
                 .catch(error => snapshots.push({ at: Date.now(), error: error.message }))
                 .finally(() => {
@@ -344,6 +466,10 @@ async function scenario(name, options, output) {
                 });
         }, 500);
         start = Date.now();
+        if (fleet) {
+            schedule(() => void fleet.kill(options.fleetLoss), 60000);
+            schedule(() => void fleet.restore(options.fleetLoss), 120000);
+        }
         const end = start + options.seconds * 1000;
         let successes = 0,
             missing = 0,
@@ -351,102 +477,134 @@ async function scenario(name, options, output) {
             prematureAcks = 0;
         const rtts = [],
             exchanges = [];
-        await Promise.all(
-            clients.map(async (client, index) => {
-                if (options.rampSeconds) await sleep((index * options.rampSeconds * 1000) / clients.length);
-                if (!client && !options.loadPhases) client = await openClient();
-                let first = true,
-                    sequence = 0;
-                while (Date.now() < end) {
-                    if (
-                        options.loadPhases &&
-                        index >= (phaseAt(options.loadPhases, (Date.now() - start) / 1000)?.users ?? 0)
-                    ) {
-                        await sleep(50);
-                        continue;
+        let openLoopStats;
+        if (options.freshDemand) {
+            openLoopStats = await runFreshDemand({ start, api, openClient, options, events });
+            successes = openLoopStats.successes;
+            missing = openLoopStats.missing;
+            httpErrors = openLoopStats.httpErrors;
+            prematureAcks = openLoopStats.prematureAcks;
+            rtts.push(...openLoopStats.rtts);
+            exchanges.push(...openLoopStats.exchanges);
+        } else
+            await Promise.all(
+                clients.map(async (client, index) => {
+                    if (options.rampSeconds) await sleep((index * options.rampSeconds * 1000) / clients.length);
+                    if (!client && !options.loadPhases) client = await openClient();
+                    let first = true,
+                        sequence = 0;
+                    let pacedPhase = -1,
+                        nextPacedSendAt = 0;
+                    while (Date.now() < end) {
+                        if (
+                            options.loadPhases &&
+                            index >= (phaseAt(options.loadPhases, (Date.now() - start) / 1000)?.users ?? 0)
+                        ) {
+                            await sleep(50);
+                            continue;
+                        }
+                        if (!client) client = await openClient();
+                        if (
+                            options.messagesPerConversation &&
+                            sequence &&
+                            sequence % options.messagesPerConversation === 0
+                        ) {
+                            client.ws.close();
+                            client = await openClient();
+                            first = true;
+                        }
+                        if (Date.now() >= end) break;
+                        // Opening a conversation can cross a phase boundary. Recheck
+                        // the permitted user set after that asynchronous setup.
+                        if (
+                            options.loadPhases &&
+                            index >= (phaseAt(options.loadPhases, (Date.now() - start) / 1000)?.users ?? 0)
+                        )
+                            continue;
+                        const sendPhase = options.loadPhases
+                            ? phaseAt(options.loadPhases, (Date.now() - start) / 1000)
+                            : undefined;
+                        if (sendPhase?.messageIntervalMs) {
+                            if (pacedPhase !== sendPhase.startSeconds) {
+                                pacedPhase = sendPhase.startSeconds;
+                                nextPacedSendAt = 0;
+                            }
+                            if (Date.now() < nextPacedSendAt) {
+                                await sleep(Math.min(50, nextPacedSendAt - Date.now()));
+                                continue;
+                            }
+                            nextPacedSendAt = Date.now() + sendPhase.messageIntervalMs;
+                        }
+                        const firstInConversation = first;
+                        const begin = Date.now();
+                        const response = await fetch(
+                            `${api.url}/v3/directline/conversations/${client.conv}/activities`,
+                            {
+                                method: 'POST',
+                                headers: {
+                                    authorization: `Bearer ${client.token}`,
+                                    'content-type': 'application/json'
+                                },
+                                body: JSON.stringify({
+                                    type: first ? 'event' : 'message',
+                                    name: first ? 'start' : undefined,
+                                    text: 'hello',
+                                    from: { id: 'test-user' }
+                                }),
+                                signal: AbortSignal.timeout((options.dispatchTimeoutMs || 20000) + 5000)
+                            }
+                        );
+                        first = false;
+                        const ackAt = Date.now();
+                        const value = await response.json();
+                        if (!response.ok) {
+                            httpErrors++;
+                            exchanges.push({
+                                index,
+                                sequence: sequence++,
+                                firstInConversation,
+                                begin,
+                                ackAt,
+                                status: response.status
+                            });
+                            await sleep(options.failedPostPauseMs || 50);
+                            continue;
+                        }
+                        assert.deepEqual(Object.keys(value), ['id']);
+                        const ack = events.find(x => x.event === 'ack' && x.id === value.id);
+                        if (!ack || Date.now() < ack.at) prematureAcks++;
+                        const waitEnd = Date.now() + (options.clientReplyWaitMs || 1800);
+                        while (!client.replies.has(value.id) && Date.now() < waitEnd) await sleep(10);
+                        if (client.replies.has(value.id)) {
+                            successes++;
+                            rtts.push(client.replies.get(value.id) - begin);
+                            exchanges.push({
+                                index,
+                                sequence: sequence++,
+                                firstInConversation,
+                                begin,
+                                ackAt,
+                                replyAt: client.replies.get(value.id),
+                                status: response.status,
+                                id: value.id
+                            });
+                        } else {
+                            missing++;
+                            exchanges.push({
+                                index,
+                                sequence: sequence++,
+                                firstInConversation,
+                                begin,
+                                ackAt,
+                                status: response.status,
+                                id: value.id,
+                                completedAt: Date.now(),
+                                missingReply: true
+                            });
+                        }
                     }
-                    if (!client) client = await openClient();
-                    if (
-                        options.messagesPerConversation &&
-                        sequence &&
-                        sequence % options.messagesPerConversation === 0
-                    ) {
-                        client.ws.close();
-                        client = await openClient();
-                        first = true;
-                    }
-                    if (Date.now() >= end) break;
-                    // Opening a conversation can cross a phase boundary. Recheck
-                    // the permitted user set after that asynchronous setup.
-                    if (
-                        options.loadPhases &&
-                        index >= (phaseAt(options.loadPhases, (Date.now() - start) / 1000)?.users ?? 0)
-                    )
-                        continue;
-                    const firstInConversation = first;
-                    const begin = Date.now();
-                    const response = await fetch(`${api.url}/v3/directline/conversations/${client.conv}/activities`, {
-                        method: 'POST',
-                        headers: { authorization: `Bearer ${client.token}`, 'content-type': 'application/json' },
-                        body: JSON.stringify({
-                            type: first ? 'event' : 'message',
-                            name: first ? 'start' : undefined,
-                            text: 'hello',
-                            from: { id: 'test-user' }
-                        }),
-                        signal: AbortSignal.timeout(25000)
-                    });
-                    first = false;
-                    const ackAt = Date.now();
-                    const value = await response.json();
-                    if (!response.ok) {
-                        httpErrors++;
-                        exchanges.push({
-                            index,
-                            sequence: sequence++,
-                            firstInConversation,
-                            begin,
-                            ackAt,
-                            status: response.status
-                        });
-                        await sleep(50);
-                        continue;
-                    }
-                    assert.deepEqual(Object.keys(value), ['id']);
-                    const ack = events.find(x => x.event === 'ack' && x.id === value.id);
-                    if (!ack || Date.now() < ack.at) prematureAcks++;
-                    const waitEnd = Date.now() + (options.clientReplyWaitMs || 1800);
-                    while (!client.replies.has(value.id) && Date.now() < waitEnd) await sleep(10);
-                    if (client.replies.has(value.id)) {
-                        successes++;
-                        rtts.push(client.replies.get(value.id) - begin);
-                        exchanges.push({
-                            index,
-                            sequence: sequence++,
-                            firstInConversation,
-                            begin,
-                            ackAt,
-                            replyAt: client.replies.get(value.id),
-                            status: response.status,
-                            id: value.id
-                        });
-                    } else {
-                        missing++;
-                        exchanges.push({
-                            index,
-                            sequence: sequence++,
-                            firstInConversation,
-                            begin,
-                            ackAt,
-                            status: response.status,
-                            id: value.id,
-                            completedAt: Date.now(),
-                            missingReply: true
-                        });
-                    }
-                }
-            })
-        );
+                })
+            );
         await sleep(options.idleSeconds ? options.idleSeconds * 1000 : 2500);
         clearInterval(observer);
         await until(() => !polling);
@@ -461,9 +619,16 @@ async function scenario(name, options, output) {
             ...options,
             startedAtMs: start,
             workloadEndAtMs: end,
-            actualWindowPhaseMs: start % Number(env.BOT_ADAPTIVE_WINDOW_MS),
+            actualWindowPhaseMs: start % Number(env.BOT_ADAPTIVE_WINDOW_MS || 2000),
             received,
             successfulReplies: successes,
+            ...(openLoopStats
+                ? {
+                      offeredRequests: exchanges.length,
+                      clientErrors: openLoopStats.clientErrors,
+                      peakClientPending: openLoopStats.peakPending
+                  }
+                : {}),
             missingReplies: missing,
             rejectedAttempts: rejected,
             droppedReplies: dropped,
@@ -481,7 +646,7 @@ async function scenario(name, options, output) {
                   }
                 : {}),
             maxObservedArrivalRate: events.reduce((max, e) => Math.max(max, e.arrivalRate || 0), 0),
-            strategy: process.env.TEST_ADAPTIVE_STRATEGY || 'errors',
+            strategy: env.BOT_ADAPTIVE_STRATEGY || 'equilibrium',
             httpErrors,
             callbackErrors,
             prematureAcks,
@@ -579,6 +744,7 @@ async function scenario(name, options, output) {
             })
         );
         timers.forEach(clearTimeout);
+        if (fleet) await fleet.close();
         bot.closeAllConnections();
         await new Promise(resolve => bot.close(resolve));
         await kafka?.close();
@@ -782,7 +948,9 @@ async function main() {
     assert(results.length);
     fs.writeFileSync(path.join(output, 'summary.json'), JSON.stringify(results, null, 2));
 }
-main().catch(error => {
-    console.error(error);
-    process.exitCode = 1;
-});
+module.exports = { scenario };
+if (require.main === module)
+    main().catch(error => {
+        console.error(error);
+        process.exitCode = 1;
+    });

@@ -6,6 +6,7 @@ import { activityStreamKey } from '../directline/conversation-stream.types';
 import { ErrorBoundaryOptions, learnErrorBoundary } from './error-boundary-policy';
 import { AdaptiveModel, initialModel, learnReplySurface, ReplyObservation, withMinimumRate } from './adaptive-policy';
 import { guardReplyPressure, ReplyPressureObservation } from './reply-pressure-policy';
+import { initialEquilibrium, learnEquilibrium, paceEquilibrium, upgradeEquilibrium } from './equilibrium-policy';
 
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const integer = (config: ConfigService, name: string, fallback: number, min: number, max: number) => {
@@ -21,11 +22,11 @@ export interface AdaptiveDispatch {
 }
 
 /** Shared per-bot-connection learner. Existing Redis connections only; HTTP ACK
- * and Kafka completion never stand in for an actual bot reply. Opt-in until the
- * locally measured controller is reviewed for production. */
+ * and Kafka completion never stand in for an actual bot reply. */
 export class AdaptiveDelivery {
     readonly enabled: boolean;
-    readonly strategy: 'errors' | 'latency';
+    readonly equilibriumEnabled: boolean;
+    readonly strategy: 'equilibrium' | 'errors' | 'latency';
     readonly errorOptions: ErrorBoundaryOptions;
     readonly guardEnabled: boolean;
     readonly slowReplyGraceMs: number;
@@ -40,6 +41,7 @@ export class AdaptiveDelivery {
     private readonly summaries = new Map<string, AdaptiveModel>();
     private ticking = false;
     private registryOffset = 0;
+    private readonly upgraded = new Set<string>();
 
     constructor(
         private readonly redis: Redis,
@@ -47,9 +49,10 @@ export class AdaptiveDelivery {
         prefix: string
     ) {
         this.enabled = String(config.get('BOT_ADAPTIVE_ENABLED') ?? 'false') === 'true';
-        const strategy = String(config.get('BOT_ADAPTIVE_STRATEGY') ?? 'errors');
-        if (strategy !== 'errors' && strategy !== 'latency') throw new Error('Invalid BOT_ADAPTIVE_STRATEGY');
-        this.strategy = strategy;
+        const strategy = String(config.get('BOT_ADAPTIVE_STRATEGY') ?? 'equilibrium');
+        if (!['equilibrium', 'errors', 'latency'].includes(strategy)) throw new Error('Invalid BOT_ADAPTIVE_STRATEGY');
+        this.strategy = strategy as typeof this.strategy;
+        this.equilibriumEnabled = strategy === 'equilibrium';
         this.errorOptions = {
             growthPercent: integer(config, 'BOT_ADAPTIVE_GROWTH_PERCENT', 25, 1, 100),
             boundaryGrowthPercent: integer(config, 'BOT_ADAPTIVE_BOUNDARY_GROWTH_PERCENT', 5, 1, 100),
@@ -60,7 +63,8 @@ export class AdaptiveDelivery {
         };
         const guard = String(config.get('BOT_ADAPTIVE_GUARD_ENABLED') ?? 'true');
         if (guard !== 'true' && guard !== 'false') throw new Error('Invalid BOT_ADAPTIVE_GUARD_ENABLED');
-        this.guardEnabled = this.enabled && this.strategy === 'errors' && guard === 'true';
+        this.guardEnabled =
+            this.enabled && (this.equilibriumEnabled || (this.strategy === 'errors' && guard === 'true'));
         this.slowReplyGraceMs = integer(config, 'BOT_ADAPTIVE_SLOW_REPLY_GRACE_MS', 15000, 1000, 300000);
         this.capacityTtlMs = integer(config, 'BOT_ADAPTIVE_CAPACITY_TTL_MS', 300000, 1000, 86400000);
         this.minimumRate = integer(config, 'BOT_ADAPTIVE_MIN_RATE', 10, 10, 100000);
@@ -86,10 +90,45 @@ export class AdaptiveDelivery {
         return `${this.key(data)}:request:${hash(data.activity.id!)}`;
     }
 
+    private model(raw: string) {
+        const model = withMinimumRate(JSON.parse(raw) as AdaptiveModel, this.minimumRate);
+        if (this.equilibriumEnabled) return upgradeEquilibrium(model);
+        if (model.equilibrium) {
+            // An explicit legacy strategy is also a whole-fleet policy switch.
+            // Keep historical learning, but do not continue the replacement policy.
+            delete model.equilibrium;
+        }
+        return model;
+    }
+
+    private async upgradeBeforeAdmission(base: string) {
+        if (this.upgraded.has(base)) return;
+        for (let attempt = 0; attempt < 8; attempt++) {
+            const raw = await this.redis.get(`${base}:model`);
+            if (
+                !raw ||
+                JSON.stringify(this.model(raw)) === raw ||
+                (await RedisCommands.commitModel.execute(
+                    this.redis,
+                    `${base}:model`,
+                    raw,
+                    JSON.stringify(this.model(raw)),
+                    this.retentionMs
+                ))
+            ) {
+                if (this.upgraded.size >= 1024) this.upgraded.clear();
+                this.upgraded.add(base);
+                return;
+            }
+        }
+        throw new Error('Adaptive model upgrade contention; retry admission');
+    }
+
     async acquire(data: AdaptiveDispatch, retried = false, deadline = 0): Promise<number> {
         if (!this.enabled || data.activity.type === 'typing') return 0;
         if (!data.activity.id) throw new Error('Adaptive dispatch requires an activity id');
         const base = this.key(data);
+        await this.upgradeBeforeAdmission(base);
         return Number(
             await RedisCommands.reserveAdaptive.execute(
                 this.redis,
@@ -101,7 +140,10 @@ export class AdaptiveDelivery {
                 `${this.root}:registry`,
                 `${base}:admission`,
                 `${base}:admission-leases`,
-                JSON.stringify(initialModel(this.initialRate, this.minimumRate)),
+                JSON.stringify({
+                    ...initialModel(this.initialRate, this.minimumRate),
+                    ...(this.equilibriumEnabled ? { equilibrium: initialEquilibrium(this.initialRate) } : {})
+                }),
                 base,
                 this.windowMs,
                 this.replyTimeoutMs,
@@ -139,6 +181,12 @@ export class AdaptiveDelivery {
         );
     }
 
+    async failFastOutage(data: AdaptiveDispatch): Promise<boolean> {
+        if (!this.enabled || !this.equilibriumEnabled) return false;
+        const raw = await this.redis.get(`${this.key(data)}:model`);
+        return !!raw && (JSON.parse(raw) as AdaptiveModel).equilibrium?.mode === 'outage';
+    }
+
     /** Mature complete cohorts only: unfinished replies are neither successes nor
      * failures until their own deadline. CAS commits a learning step once across replicas. */
     async tick() {
@@ -166,7 +214,7 @@ export class AdaptiveDelivery {
                         this.retentionMs
                     );
                     if (!result.length) break;
-                    const model = withMinimumRate(JSON.parse(result[0]) as AdaptiveModel, this.minimumRate);
+                    const model = this.model(result[0]);
                     this.summaries.set(base.slice(-16), model);
                     if (result.length < 3) {
                         // Repair persisted pre-upgrade allowances even without a completed cohort.
@@ -184,14 +232,15 @@ export class AdaptiveDelivery {
                         ...(JSON.parse(result[2]) as ReplyObservation),
                         observedWindow: Number(result[3])
                     };
-                    const next =
-                        this.strategy === 'errors'
-                            ? learnErrorBoundary(
-                                  this.guardEnabled ? model : { ...model, guard: undefined, recovery: undefined },
-                                  observation,
-                                  this.errorOptions
-                              )
-                            : learnReplySurface(model, observation);
+                    const next = model.equilibrium
+                        ? learnEquilibrium(model, observation)
+                        : this.strategy === 'errors'
+                          ? learnErrorBoundary(
+                                this.guardEnabled ? model : { ...model, guard: undefined, recovery: undefined },
+                                observation,
+                                this.errorOptions
+                            )
+                          : learnReplySurface(model, observation);
                     const won = await RedisCommands.commitCohort.execute(
                         this.redis,
                         `${base}:model`,
@@ -222,12 +271,14 @@ export class AdaptiveDelivery {
             this.slowReplyGraceMs
         );
         if (result.length !== 2) return;
-        const model = withMinimumRate(JSON.parse(result[0]) as AdaptiveModel, this.minimumRate);
+        const model = this.model(result[0]);
         const observation = JSON.parse(result[1]) as ReplyPressureObservation;
-        const next = guardReplyPressure(model, observation, {
-            ...this.errorOptions,
-            capacityTtlMs: this.capacityTtlMs
-        });
+        const next = model.equilibrium
+            ? paceEquilibrium(model, observation)
+            : guardReplyPressure(model, observation, {
+                  ...this.errorOptions,
+                  capacityTtlMs: this.capacityTtlMs
+              });
         const won = await RedisCommands.commitModel.execute(
             this.redis,
             `${base}:model`,
@@ -240,6 +291,7 @@ export class AdaptiveDelivery {
     snapshot() {
         return [...this.summaries].slice(-16).map(([connection, m]) => ({
             connection,
+            equilibrium: m.equilibrium,
             strategy: this.strategy,
             guardEnabled: this.guardEnabled,
             replyPressure: m.guard,
@@ -258,7 +310,9 @@ export class AdaptiveDelivery {
             skipped: m.skipped,
             cells: Object.keys(m.cells).length,
             reason: m.reason,
-            lastHealthyRate: this.strategy === 'errors' ? m.errorProbe?.healthyRate : m.probe?.healthyRate,
+            lastHealthyRate:
+                m.equilibrium?.healthyRate ??
+                (this.strategy === 'errors' ? m.errorProbe?.healthyRate : m.probe?.healthyRate),
             lastHealthyReplyMs: this.strategy === 'errors' ? m.errorProbe?.healthyReplyMs : m.probe?.healthyReplyMs
         }));
     }
