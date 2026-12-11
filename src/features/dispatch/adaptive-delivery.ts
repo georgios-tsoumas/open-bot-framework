@@ -4,7 +4,7 @@ import { createHash } from 'crypto';
 import Redis from 'ioredis';
 import { activityStreamKey } from '../directline/conversation-stream.types';
 import { ErrorBoundaryOptions, learnErrorBoundary } from './error-boundary-policy';
-import { AdaptiveModel, initialModel, learnReplySurface, ReplyObservation } from './adaptive-policy';
+import { AdaptiveModel, initialModel, learnReplySurface, ReplyObservation, withMinimumRate } from './adaptive-policy';
 import { guardReplyPressure, ReplyPressureObservation } from './reply-pressure-policy';
 
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -31,6 +31,7 @@ export class AdaptiveDelivery {
     readonly slowReplyGraceMs: number;
     readonly capacityTtlMs: number;
     readonly initialRate: number;
+    readonly minimumRate: number;
     readonly windowMs: number;
     readonly replyTimeoutMs: number;
     readonly maxPending: number;
@@ -62,7 +63,8 @@ export class AdaptiveDelivery {
         this.guardEnabled = this.enabled && this.strategy === 'errors' && guard === 'true';
         this.slowReplyGraceMs = integer(config, 'BOT_ADAPTIVE_SLOW_REPLY_GRACE_MS', 15000, 1000, 300000);
         this.capacityTtlMs = integer(config, 'BOT_ADAPTIVE_CAPACITY_TTL_MS', 300000, 1000, 86400000);
-        this.initialRate = integer(config, 'BOT_ADAPTIVE_INITIAL_RATE', 8, 1, 100000);
+        this.minimumRate = integer(config, 'BOT_ADAPTIVE_MIN_RATE', 10, 10, 100000);
+        this.initialRate = Math.max(this.minimumRate, integer(config, 'BOT_ADAPTIVE_INITIAL_RATE', 10, 1, 100000));
         this.windowMs = integer(config, 'BOT_ADAPTIVE_WINDOW_MS', 2000, 100, 60000);
         this.replyTimeoutMs = integer(config, 'BOT_ADAPTIVE_REPLY_TIMEOUT_MS', 30000, 100, 300000);
         this.maxPending = integer(config, 'BOT_ADAPTIVE_MAX_PENDING', 4096, 1, 100000);
@@ -99,7 +101,7 @@ export class AdaptiveDelivery {
                 `${this.root}:registry`,
                 `${base}:admission`,
                 `${base}:admission-leases`,
-                JSON.stringify(initialModel(this.initialRate)),
+                JSON.stringify(initialModel(this.initialRate, this.minimumRate)),
                 base,
                 this.windowMs,
                 this.replyTimeoutMs,
@@ -143,17 +145,17 @@ export class AdaptiveDelivery {
         if (!this.enabled || this.ticking) return;
         this.ticking = true;
         try {
-            const bases = (await RedisCommands.scanConnections.execute(
+            const bases = await RedisCommands.scanConnections.execute(
                 this.redis,
                 `${this.root}:registry`,
                 this.retentionMs,
                 this.registryOffset
-            )) as string[];
+            );
             this.registryOffset += bases.length;
             for (const base of bases) {
                 if (this.guardEnabled) await this.guardPressure(base);
                 for (let iteration = 0; iteration < 4; iteration++) {
-                    const result = (await RedisCommands.readCohort.execute(
+                    const result = await RedisCommands.readCohort.execute(
                         this.redis,
                         `${base}:model`,
                         `${base}:pending`,
@@ -162,11 +164,22 @@ export class AdaptiveDelivery {
                         this.windowMs,
                         String(this.guardEnabled),
                         this.retentionMs
-                    )) as string[];
+                    );
                     if (!result.length) break;
-                    const model = JSON.parse(result[0]) as AdaptiveModel;
+                    const model = withMinimumRate(JSON.parse(result[0]) as AdaptiveModel, this.minimumRate);
                     this.summaries.set(base.slice(-16), model);
-                    if (result.length < 3) break;
+                    if (result.length < 3) {
+                        // Repair persisted pre-upgrade allowances even without a completed cohort.
+                        if (JSON.stringify(model) !== result[0])
+                            await RedisCommands.commitModel.execute(
+                                this.redis,
+                                `${base}:model`,
+                                result[0],
+                                JSON.stringify(model),
+                                this.retentionMs
+                            );
+                        break;
+                    }
                     const observation = {
                         ...(JSON.parse(result[2]) as ReplyObservation),
                         observedWindow: Number(result[3])
@@ -198,7 +211,7 @@ export class AdaptiveDelivery {
         }
     }
     private async guardPressure(base: string) {
-        const result = (await RedisCommands.readPressure.execute(
+        const result = await RedisCommands.readPressure.execute(
             this.redis,
             `${base}:model`,
             `${base}:pending`,
@@ -207,9 +220,9 @@ export class AdaptiveDelivery {
             this.replyTimeoutMs,
             base,
             this.slowReplyGraceMs
-        )) as string[];
+        );
         if (result.length !== 2) return;
-        const model = JSON.parse(result[0]) as AdaptiveModel;
+        const model = withMinimumRate(JSON.parse(result[0]) as AdaptiveModel, this.minimumRate);
         const observation = JSON.parse(result[1]) as ReplyPressureObservation;
         const next = guardReplyPressure(model, observation, {
             ...this.errorOptions,
@@ -234,6 +247,7 @@ export class AdaptiveDelivery {
             cooldownUntil: m.errorProbe?.cooldownUntil,
             retreats: m.errorProbe?.retreats || 0,
             rate: m.rate,
+            minimumRate: this.minimumRate,
             operatingRate: m.operatingRate,
             surfacePrediction: m.surfacePrediction,
             baselineMs: m.baselineMs,
