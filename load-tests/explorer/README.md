@@ -5,6 +5,10 @@ This experiment calls the actual compiled `learnEquilibrium` and
 live connection settings. An Optuna TPE search evaluates seven existing knobs.
 It does not train a neural network and does not tune on production traffic.
 
+See the [first measured comparison](../../docs/offline-explorer-comparison.md).
+Its selected settings were rejected after full-stack validation; they are not
+recommended production defaults.
+
 ## Running
 
 Use an immutable build with its normal Node dependencies available. Set
