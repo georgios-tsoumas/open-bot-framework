@@ -55,23 +55,34 @@ integration('bounded dashboard history on shared Redis', () => {
         expect(JSON.stringify(result)).not.toContain('do-not-expose');
         expect(await redis.pttl(`${base}:decisions`)).toBeGreaterThan(3500000);
     });
-    it('captures immediate loss backoff and counts failures once despite duplicate completion', async () => {
-        const request = {
-            botConnectionId: bot.id,
-            endpoint: bot.endpoint,
-            conversationId: randomUUID(),
-            activity: { id: randomUUID(), type: 'message' }
-        };
-        expect(await adaptive.acquire(request)).toBe(0);
-        await adaptive.fail(request);
-        await adaptive.fail(request);
-        expect(await redis.xlen(`${base}:decisions`)).toBe(1);
-        const signals = await redis.keys(`${base}:signal:*`);
-        let failed = 0;
-        for (const key of signals) failed += Number(await redis.hget(key, 'failed'));
-        expect(failed).toBe(1);
-        expect((await service.read(bot.id, 5)).connection.events[0].reason).toBe('failed-reply-backoff');
-    });
+    it.each([10, 20])(
+        'counts duplicate failures once and records only actual rate changes from %s',
+        async initialRate => {
+            adaptive = new AdaptiveDelivery(
+                redis,
+                new ConfigService({ BOT_ADAPTIVE_ENABLED: 'true', BOT_ADAPTIVE_INITIAL_RATE: initialRate }),
+                prefix
+            );
+            const request = {
+                botConnectionId: bot.id,
+                endpoint: bot.endpoint,
+                conversationId: randomUUID(),
+                activity: { id: randomUUID(), type: 'message' }
+            };
+            expect(await adaptive.acquire(request)).toBe(0);
+            await adaptive.fail(request);
+            await adaptive.fail(request);
+            const rateChanged = initialRate > 10;
+            expect(await redis.xlen(`${base}:decisions`)).toBe(rateChanged ? 1 : 0);
+            const signals = await redis.keys(`${base}:signal:*`);
+            let failed = 0;
+            for (const key of signals) failed += Number(await redis.hget(key, 'failed'));
+            expect(failed).toBe(1);
+            const events = (await service.read(bot.id, 5)).connection.events;
+            if (rateChanged) expect(events[0]).toMatchObject({ from: 20, to: 14, reason: 'failed-reply-backoff' });
+            else expect(events).toHaveLength(0);
+        }
+    );
     it('bounds retained decisions, omits unchanged writes and rejects stale CAS writes', async () => {
         let before = JSON.stringify(initialModel(8));
         await redis.set(`${base}:model`, before);
