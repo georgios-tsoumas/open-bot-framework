@@ -624,8 +624,8 @@ async function scenario(name, options, output) {
         await until(() => !polling);
         const modelKeys = await redis.keys(`${prefix}:adaptive:v1:bot:*:model`);
         const models = modelKeys.length ? (await redis.mget(...modelKeys)).map(v => JSON.parse(v)) : [];
-        if (options.adaptiveTuning) {
-            assert(models.length > 0, 'Tuned scenario must create a model');
+        if (options.adaptiveTuning && options.adaptiveTuning.enabled !== false) {
+            assert(models.length > 0, 'Tuned adaptive scenario must create a model');
             for (const model of models) {
                 assert.equal(model.settingsRevision, 1, 'Worker must apply the seeded settings revision');
                 for (const [key, value] of Object.entries(options.adaptiveTuning))
