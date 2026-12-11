@@ -168,7 +168,7 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                 if (state.entries[0]?.done) this.commitCompleted(partition, state);
         }, 1000);
         this.commitRetry.unref();
-        if (this.elastic || this.dispatch.adaptive.enabled) {
+        if (this.elastic || this.dispatch.adaptive.enabled || this.dispatch.adaptive.equilibriumEnabled) {
             this.loop.enable();
             this.controlTimer = setInterval(() => this.controlWorkers(), 1000);
             this.controlTimer.unref();
@@ -377,7 +377,8 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                     while (valid() && Date.now() < deadline) {
                         const backoff = Math.max(0, nextAttemptAt - Date.now());
                         const cooldown =
-                            backoff || (await this.limiter.acquire(data.endpoint, this.dispatch.adaptive.enabled));
+                            backoff ||
+                            (await this.limiter.acquire(data.endpoint, await this.dispatch.adaptive.enabledFor(data)));
                         if (
                             this.dispatch.adaptive.equilibriumEnabled &&
                             cooldown &&

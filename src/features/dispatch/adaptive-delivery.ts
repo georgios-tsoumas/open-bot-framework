@@ -7,6 +7,7 @@ import { ErrorBoundaryOptions, learnErrorBoundary } from './error-boundary-polic
 import { AdaptiveModel, initialModel, learnReplySurface, ReplyObservation, withMinimumRate } from './adaptive-policy';
 import { guardReplyPressure, ReplyPressureObservation } from './reply-pressure-policy';
 import { initialEquilibrium, learnEquilibrium, paceEquilibrium, upgradeEquilibrium } from './equilibrium-policy';
+import { AdaptiveTuning, TuningEnvelope, tuningDefaults, validateTuning } from './adaptive-tuning';
 
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const integer = (config: ConfigService, name: string, fallback: number, min: number, max: number) => {
@@ -42,6 +43,11 @@ export class AdaptiveDelivery {
     private ticking = false;
     private registryOffset = 0;
     private readonly upgraded = new Set<string>();
+    private readonly defaults: AdaptiveTuning;
+    private readonly settingsCache = new Map<
+        string,
+        { until: number; value: Promise<{ revision: number; values: AdaptiveTuning }> }
+    >();
 
     constructor(
         private readonly redis: Redis,
@@ -74,6 +80,7 @@ export class AdaptiveDelivery {
         this.maxPending = integer(config, 'BOT_ADAPTIVE_MAX_PENDING', 4096, 1, 100000);
         this.retentionMs = integer(config, 'BOT_ADAPTIVE_RETENTION_SECONDS', 86400, 600, 2592000) * 1000;
         this.root = `${prefix}:adaptive:v1`;
+        this.defaults = tuningDefaults(config);
     }
 
     key(data: Pick<AdaptiveDispatch, 'botConnectionId' | 'endpoint'>) {
@@ -90,8 +97,34 @@ export class AdaptiveDelivery {
         return `${this.key(data)}:request:${hash(data.activity.id!)}`;
     }
 
-    private model(raw: string) {
-        const model = withMinimumRate(JSON.parse(raw) as AdaptiveModel, this.minimumRate);
+    private settings(base: string) {
+        const cached = this.settingsCache.get(base);
+        if (cached && cached.until > Date.now()) return cached.value;
+        const value = this.redis
+            .get(`${base}:settings`)
+            .then(raw => {
+                const envelope = raw ? (JSON.parse(raw) as TuningEnvelope) : { revision: 0, overrides: {} };
+                return {
+                    revision: envelope.revision,
+                    values: { ...this.defaults, ...validateTuning(envelope.overrides, this.defaults) }
+                };
+            })
+            .catch(error => {
+                this.settingsCache.delete(base);
+                throw error;
+            });
+        if (this.settingsCache.size >= 1024) this.settingsCache.delete(this.settingsCache.keys().next().value!);
+        this.settingsCache.set(base, { until: Date.now() + 1000, value });
+        return value;
+    }
+    private model(raw: string, settings: { revision: number; values: AdaptiveTuning }) {
+        const previous = JSON.parse(raw) as AdaptiveModel;
+        if ((previous.settingsRevision ?? 0) > settings.revision && previous.tuning) {
+            settings = { revision: previous.settingsRevision!, values: previous.tuning };
+        }
+        const model = withMinimumRate(previous, settings.values.minimumRate);
+        model.tuning = settings.values;
+        model.settingsRevision = settings.revision;
         if (this.equilibriumEnabled) return upgradeEquilibrium(model);
         if (model.equilibrium) {
             // An explicit legacy strategy is also a whole-fleet policy switch.
@@ -101,23 +134,28 @@ export class AdaptiveDelivery {
         return model;
     }
 
-    private async upgradeBeforeAdmission(base: string) {
-        if (this.upgraded.has(base)) return;
+    async enabledFor(data: Pick<AdaptiveDispatch, 'botConnectionId' | 'endpoint'>): Promise<boolean> {
+        return this.equilibriumEnabled ? (await this.settings(this.key(data))).values.enabled : this.enabled;
+    }
+
+    private async upgradeBeforeAdmission(base: string, settings: { revision: number; values: AdaptiveTuning }) {
+        const version = `${base}:${settings.revision}`;
+        if (this.upgraded.has(version)) return;
         for (let attempt = 0; attempt < 8; attempt++) {
             const raw = await this.redis.get(`${base}:model`);
             if (
                 !raw ||
-                JSON.stringify(this.model(raw)) === raw ||
+                JSON.stringify(this.model(raw, settings)) === raw ||
                 (await RedisCommands.commitModel.execute(
                     this.redis,
                     `${base}:model`,
                     raw,
-                    JSON.stringify(this.model(raw)),
+                    JSON.stringify(this.model(raw, settings)),
                     this.retentionMs
                 ))
             ) {
                 if (this.upgraded.size >= 1024) this.upgraded.clear();
-                this.upgraded.add(base);
+                this.upgraded.add(version);
                 return;
             }
         }
@@ -125,10 +163,16 @@ export class AdaptiveDelivery {
     }
 
     async acquire(data: AdaptiveDispatch, retried = false, deadline = 0): Promise<number> {
-        if (!this.enabled || data.activity.type === 'typing') return 0;
-        if (!data.activity.id) throw new Error('Adaptive dispatch requires an activity id');
+        if (data.activity.type === 'typing') return 0;
         const base = this.key(data);
-        await this.upgradeBeforeAdmission(base);
+        const settings = await this.settings(base);
+        const tuning = this.equilibriumEnabled ? settings.values : this.defaults;
+        if (!tuning.enabled) {
+            if (data.activity.id) await this.fail(data, true);
+            return 0;
+        }
+        if (!data.activity.id) throw new Error('Adaptive dispatch requires an activity id');
+        await this.upgradeBeforeAdmission(base, settings);
         return Number(
             await RedisCommands.reserveAdaptive.execute(
                 this.redis,
@@ -141,27 +185,29 @@ export class AdaptiveDelivery {
                 `${base}:admission`,
                 `${base}:admission-leases`,
                 JSON.stringify({
-                    ...initialModel(this.initialRate, this.minimumRate),
-                    ...(this.equilibriumEnabled ? { equilibrium: initialEquilibrium(this.initialRate) } : {})
+                    ...initialModel(tuning.initialRate, tuning.minimumRate),
+                    tuning,
+                    settingsRevision: settings.revision,
+                    ...(this.equilibriumEnabled ? { equilibrium: initialEquilibrium(tuning.initialRate) } : {})
                 }),
                 base,
                 this.windowMs,
-                this.replyTimeoutMs,
+                tuning.replyTimeoutMs,
                 this.retentionMs,
                 data.activity.id,
-                this.maxPending,
+                tuning.maxPending,
                 String(retried),
                 this.strategy === 'errors' ? this.errorOptions.backoffPercent : 0,
                 this.errorOptions.settlingWindows,
                 deadline,
                 2000, // Poll sleep is capped at 250 ms; a disappeared worker cannot strand the head.
-                String(this.guardEnabled)
+                String(this.guardEnabled || this.equilibriumEnabled)
             )
         );
     }
 
     async observe(conversation: string, watermark: string | undefined, replyToId?: string) {
-        if (!this.enabled || !watermark || !/^v2:\d+-\d+$/.test(watermark)) return;
+        if (!watermark || !/^v2:\d+-\d+$/.test(watermark)) return;
         await RedisCommands.observeReply.execute(
             this.redis,
             this.correlation(conversation),
@@ -171,7 +217,7 @@ export class AdaptiveDelivery {
     }
 
     async fail(data: AdaptiveDispatch, skipped = false) {
-        if (!this.enabled || data.activity.type === 'typing') return;
+        if (data.activity.type === 'typing') return;
         await RedisCommands.finishReply.execute(
             this.redis,
             this.request(data),
@@ -182,7 +228,8 @@ export class AdaptiveDelivery {
     }
 
     async failFastOutage(data: AdaptiveDispatch): Promise<boolean> {
-        if (!this.enabled || !this.equilibriumEnabled) return false;
+        if (!this.equilibriumEnabled) return false;
+        if (!(await this.settings(this.key(data))).values.enabled) return false;
         const raw = await this.redis.get(`${this.key(data)}:model`);
         return !!raw && (JSON.parse(raw) as AdaptiveModel).equilibrium?.mode === 'outage';
     }
@@ -190,7 +237,7 @@ export class AdaptiveDelivery {
     /** Mature complete cohorts only: unfinished replies are neither successes nor
      * failures until their own deadline. CAS commits a learning step once across replicas. */
     async tick() {
-        if (!this.enabled || this.ticking) return;
+        if (this.ticking) return;
         this.ticking = true;
         try {
             const bases = await RedisCommands.scanConnections.execute(
@@ -201,7 +248,8 @@ export class AdaptiveDelivery {
             );
             this.registryOffset += bases.length;
             for (const base of bases) {
-                if (this.guardEnabled) await this.guardPressure(base);
+                const settings = await this.settings(base);
+                if (this.guardEnabled || this.equilibriumEnabled) await this.guardPressure(base, settings);
                 for (let iteration = 0; iteration < 4; iteration++) {
                     const result = await RedisCommands.readCohort.execute(
                         this.redis,
@@ -210,11 +258,11 @@ export class AdaptiveDelivery {
                         `${base}:cohorts`,
                         `${base}:budget`,
                         this.windowMs,
-                        String(this.guardEnabled),
+                        String(this.guardEnabled || this.equilibriumEnabled),
                         this.retentionMs
                     );
                     if (!result.length) break;
-                    const model = this.model(result[0]);
+                    const model = this.model(result[0], settings);
                     this.summaries.set(base.slice(-16), model);
                     if (result.length < 3) {
                         // Repair persisted pre-upgrade allowances even without a completed cohort.
@@ -259,19 +307,19 @@ export class AdaptiveDelivery {
             this.ticking = false;
         }
     }
-    private async guardPressure(base: string) {
+    private async guardPressure(base: string, settings: { revision: number; values: AdaptiveTuning }) {
         const result = await RedisCommands.readPressure.execute(
             this.redis,
             `${base}:model`,
             `${base}:pending`,
             `${base}:admission`,
             this.windowMs,
-            this.replyTimeoutMs,
+            settings.values.replyTimeoutMs,
             base,
             this.slowReplyGraceMs
         );
         if (result.length !== 2) return;
-        const model = this.model(result[0]);
+        const model = this.model(result[0], settings);
         const observation = JSON.parse(result[1]) as ReplyPressureObservation;
         const next = model.equilibrium
             ? paceEquilibrium(model, observation)
@@ -292,14 +340,16 @@ export class AdaptiveDelivery {
         return [...this.summaries].slice(-16).map(([connection, m]) => ({
             connection,
             equilibrium: m.equilibrium,
+            settingsRevision: m.settingsRevision ?? 0,
             strategy: this.strategy,
-            guardEnabled: this.guardEnabled,
+            adaptiveEnabled: this.equilibriumEnabled ? (m.tuning?.enabled ?? this.enabled) : this.enabled,
+            guardEnabled: this.equilibriumEnabled ? (m.tuning?.enabled ?? this.enabled) : this.guardEnabled,
             replyPressure: m.guard,
             recovery: m.recovery,
             cooldownUntil: m.errorProbe?.cooldownUntil,
             retreats: m.errorProbe?.retreats || 0,
             rate: m.rate,
-            minimumRate: this.minimumRate,
+            minimumRate: m.minimumRate ?? this.minimumRate,
             operatingRate: m.operatingRate,
             surfacePrediction: m.surfacePrediction,
             baselineMs: m.baselineMs,

@@ -18,6 +18,7 @@ import {
 import { apiClient } from '@/services/api';
 import { OperationsData, MetricPoint } from '@/types/dashboard';
 import { MetricChart, metric, timeLabel } from '@/components/MetricChart';
+import { AdvancedAdaptiveSettings } from '@/components/AdvancedAdaptiveSettings';
 
 const blue = '#818cf8',
     teal = '#14b8a6',
@@ -207,6 +208,7 @@ export function OperationsPage() {
                           : 'No adaptive samples for this connection yet. History begins when it receives traffic.'}
                 </div>
             )}
+            {data?.selectedBotId && <AdvancedAdaptiveSettings key={data.selectedBotId} botId={data.selectedBotId} />}
             <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
                 <Stat
                     icon={Waves}

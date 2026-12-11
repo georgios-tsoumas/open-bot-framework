@@ -102,7 +102,7 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
             }
             if (await this.redis.set(`${this.root}:sample-lock`, '1', 'PX', 4500, 'NX')) {
                 await this.append(`${this.root}:fleet`, fleetSample(await this.pods(), Date.now()));
-                if (this.adaptive.enabled) {
+                {
                     for (const bot of await this.connections()) {
                         if (this.stopped || bot.useDummyEndpoint) continue;
                         const base = this.base(bot);
@@ -122,7 +122,7 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
                             Number(values[3][1]),
                             Number(values[4][1]),
                             this.adaptive.windowMs,
-                            this.adaptive.guardEnabled,
+                            this.adaptive.guardEnabled || this.adaptive.equilibriumEnabled,
                             now
                         );
                         await this.append(`${base}:history`, point);
@@ -150,7 +150,7 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
         return {
             sampledAt: Date.now(),
             retentionMinutes: 60,
-            adaptiveEnabled: this.adaptive.enabled,
+            adaptiveEnabled: points.at(-1)?.adaptiveEnabled ?? this.adaptive.enabled,
             stackMode: this.stack.enabled,
             bots: bots.map(({ id, handle, useDummyEndpoint }) => ({ id, handle, dummy: useDummyEndpoint === true })),
             selectedBotId: selected?.id ?? null,

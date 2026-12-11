@@ -1,4 +1,5 @@
 import { OperationsData } from '@/types/dashboard';
+import type { AdaptiveSettingsView } from '@/components/AdvancedAdaptiveSettings';
 import axios, { AxiosInstance } from 'axios';
 import { OpenBot, OpenBotSecret, WebChatChannel, PaginatedResponse, LoginResponse } from '@/types';
 
@@ -62,6 +63,26 @@ class ApiClient {
   async getDashboard(botId: string | undefined, minutes: number, signal?: AbortSignal): Promise<OperationsData> {
     const response = await this.client.get('/api/dashboard', { params: { botId, minutes }, signal, timeout: 10000 });
     return response.data;
+  }
+
+  async getAdaptiveSettings(botId: string): Promise<AdaptiveSettingsView> {
+      return (await this.client.get(`/api/dashboard/bots/${encodeURIComponent(botId)}/advanced`, { timeout: 10000 }))
+          .data;
+  }
+
+  async saveAdaptiveSettings(
+      botId: string,
+      revision: number,
+      overrides: Record<string, number | boolean>,
+      acknowledged: boolean
+  ): Promise<AdaptiveSettingsView> {
+      return (
+          await this.client.put(
+              `/api/dashboard/bots/${encodeURIComponent(botId)}/advanced`,
+              { revision, overrides, acknowledged },
+              { timeout: 10000 }
+          )
+      ).data;
   }
 
   async getOpenBots(page: number = 0, pageSize: number = 10): Promise<PaginatedResponse<OpenBot>> {

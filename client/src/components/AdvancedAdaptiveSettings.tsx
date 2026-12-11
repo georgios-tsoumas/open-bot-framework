@@ -1,0 +1,300 @@
+import { useEffect, useState } from 'react';
+import { apiClient } from '@/services/api';
+
+export interface AdaptiveSettingsView {
+    botId: string;
+    revision: number;
+    runtimeRevision: number | null;
+    defaults: Record<string, number | boolean>;
+    overrides: Record<string, number | boolean>;
+    effective: Record<string, number | boolean>;
+    fields: Record<
+        string,
+        { label: string; default: number; min: number; max: number; unit: string; group: string; help: string }
+    >;
+    editable: boolean;
+    warning: string;
+    history: Array<{
+        revision: number;
+        at: string;
+        actor: string;
+        overrides: Record<string, number | boolean>;
+        effective?: Record<string, number | boolean>;
+    }>;
+    restartOnly: Record<string, string | number>;
+}
+
+export function AdvancedAdaptiveSettings({ botId }: { botId: string }) {
+    const [open, setOpen] = useState(false);
+    const [data, setData] = useState<AdaptiveSettingsView | null>(null);
+    const [draft, setDraft] = useState<Record<string, number | boolean>>({});
+    const [acknowledged, setAcknowledged] = useState(false);
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState('');
+    const [notice, setNotice] = useState('');
+    const [reload, setReload] = useState(0);
+    useEffect(() => {
+        if (!open) return;
+        let cancelled = false;
+        setBusy(true);
+        setError('');
+        setData(null);
+        setAcknowledged(false);
+        apiClient
+            .getAdaptiveSettings(botId)
+            .then(value => {
+                if (!cancelled) {
+                    setData(value);
+                    setDraft(value.effective);
+                }
+            })
+            .catch(() => {
+                if (!cancelled) setError('Could not load advanced settings. Reload to try again.');
+            })
+            .finally(() => {
+                if (!cancelled) setBusy(false);
+            });
+        return () => {
+            cancelled = true;
+        };
+    }, [botId, open, reload]);
+    const changes = data ? Object.keys(draft).filter(key => draft[key] !== data.effective[key]) : [];
+    async function save() {
+        if (!data) return;
+        setBusy(true);
+        setError('');
+        setNotice('');
+        const overrides = Object.fromEntries(
+            Object.entries(draft).filter(([key, value]) => value !== data.defaults[key])
+        );
+        try {
+            const next = await apiClient.saveAdaptiveSettings(botId, data.revision, overrides, acknowledged);
+            setData(next);
+            setDraft(next.effective);
+            setAcknowledged(false);
+            setNotice(
+                next.runtimeRevision === next.revision
+                    ? 'Saved. Workers pick up this configuration within 6 seconds. Existing request deadlines stay unchanged.'
+                    : 'Saved in the database. Runtime propagation is pending; reload to check its status.'
+            );
+        } catch (e: unknown) {
+            const response = (e as { response?: { status?: number; data?: { message?: string | string[] } } }).response;
+            setError(
+                response?.status === 409
+                    ? 'Another session changed these settings. Reload and review before saving again.'
+                    : String(response?.data?.message || 'Save failed. Your edits are still here.')
+            );
+        } finally {
+            setBusy(false);
+        }
+    }
+    return (
+        <section className="ops-panel">
+            <button
+                type="button"
+                className="text-sm font-semibold flex w-full items-center justify-between"
+                aria-expanded={open}
+                onClick={() => setOpen(!open)}
+            >
+                <span>Advanced throughput settings</span>
+                <span aria-hidden="true">{open ? '−' : '+'}</span>
+            </button>
+            {open && (
+                <div className="mt-5 space-y-5">
+                    <div className="ops-notice text-amber-700 dark:text-amber-300" role="note">
+                        <strong>Do NOT change these settings unless you know what you are doing.</strong>
+                        <p className="mt-1 text-xs">
+                            Changes affect live traffic for this bot connection across every worker. Higher rates can
+                            overload the bot; shorter deadlines can classify legitimate slow work as failures.
+                        </p>
+                    </div>
+                    {error && (
+                        <p role="alert" className="text-sm text-red-500">
+                            {error}
+                        </p>
+                    )}
+                    {notice && (
+                        <p role="status" className="text-sm text-teal-600 dark:text-teal-400">
+                            {notice}
+                        </p>
+                    )}
+                    <button
+                        type="button"
+                        className="text-xs underline"
+                        onClick={() => {
+                            setNotice('');
+                            setReload(v => v + 1);
+                        }}
+                        disabled={busy}
+                    >
+                        Reload saved settings
+                    </button>
+                    {!data && busy && <p>Loading settings…</p>}
+                    {data && (
+                        <>
+                            <p className="text-xs text-content-muted">
+                                Saved revision {data.revision} ·{' '}
+                                {data.runtimeRevision === data.revision
+                                    ? 'Published to workers'
+                                    : 'Propagation pending'}{' '}
+                                · Overrides are stored in the database.
+                            </p>
+                            {!data.editable && (
+                                <p className="ops-notice">
+                                    Live tuning is available for regular bot connections using the equilibrium
+                                    controller.
+                                </p>
+                            )}
+                            <fieldset disabled={busy || !data.editable} className="space-y-5 disabled:opacity-60">
+                                <label className="flex gap-3 text-sm items-center">
+                                    <input
+                                        type="checkbox"
+                                        checked={draft.enabled === true}
+                                        onChange={e => setDraft({ ...draft, enabled: e.target.checked })}
+                                    />
+                                    Enable adaptive throughput for this connection
+                                </label>
+                                <p className="text-xs text-content-muted">
+                                    Disabling adaptive throughput bypasses its admission control for new sends. Existing
+                                    delivery retries and pending reply observations continue.
+                                </p>
+                                {[...new Set(Object.values(data.fields).map(f => f.group))].map(group => (
+                                    <details
+                                        key={group}
+                                        className="rounded-lg border border-current/10 p-4"
+                                        open={group === 'Admission'}
+                                    >
+                                        <summary className="cursor-pointer text-sm font-semibold">{group}</summary>
+                                        <div className="grid md:grid-cols-2 gap-5 mt-5">
+                                            {Object.entries(data.fields)
+                                                .filter(([, f]) => f.group === group)
+                                                .map(([key, f]) => (
+                                                    <div key={key}>
+                                                        <label
+                                                            htmlFor={`adaptive-${key}`}
+                                                            className="block text-xs font-medium mb-2"
+                                                        >
+                                                            {f.label}{' '}
+                                                            <span className="text-content-muted">({f.unit})</span>
+                                                        </label>
+                                                        <input
+                                                            id={`adaptive-${key}`}
+                                                            className="ops-select w-full"
+                                                            type="number"
+                                                            min={f.min}
+                                                            max={f.max}
+                                                            step="any"
+                                                            value={
+                                                                Number.isFinite(draft[key]) ? Number(draft[key]) : ''
+                                                            }
+                                                            onChange={e =>
+                                                                setDraft({
+                                                                    ...draft,
+                                                                    [key]:
+                                                                        e.target.value === ''
+                                                                            ? NaN
+                                                                            : Number(e.target.value)
+                                                                })
+                                                            }
+                                                        />
+                                                        <p className="text-[11px] text-content-muted mt-2">
+                                                            {f.help} Default: {String(data.defaults[key])}. Range:{' '}
+                                                            {f.min}–{f.max}.
+                                                        </p>
+                                                    </div>
+                                                ))}
+                                        </div>
+                                    </details>
+                                ))}
+                                {changes.length > 0 && (
+                                    <div className="text-xs rounded-lg border border-current/10 p-4">
+                                        <strong>Changes to apply</strong>
+                                        <ul className="mt-2 space-y-1">
+                                            {changes.map(key => (
+                                                <li key={key}>
+                                                    {data.fields[key]?.label || 'Adaptive throughput'}:{' '}
+                                                    {String(data.effective[key])} → {String(draft[key])}
+                                                </li>
+                                            ))}
+                                        </ul>
+                                    </div>
+                                )}
+                                <label className="flex gap-3 items-start text-xs">
+                                    <input
+                                        type="checkbox"
+                                        checked={acknowledged}
+                                        onChange={e => setAcknowledged(e.target.checked)}
+                                    />
+                                    I understand these changes affect live traffic and have reviewed the values.
+                                </label>
+                                <div className="flex gap-4 items-center">
+                                    <button
+                                        type="button"
+                                        className="px-4 py-2 rounded-lg bg-primary-600 text-white text-sm disabled:opacity-50"
+                                        disabled={
+                                            !acknowledged ||
+                                            !changes.length ||
+                                            Object.values(draft).some(v => typeof v === 'number' && !Number.isFinite(v))
+                                        }
+                                        onClick={() => void save()}
+                                    >
+                                        {busy ? 'Saving…' : 'Save and apply'}
+                                    </button>
+                                    <button
+                                        type="button"
+                                        className="text-xs underline"
+                                        onClick={() => {
+                                            setDraft(data.defaults);
+                                            setAcknowledged(false);
+                                            setNotice('Defaults loaded into the form. Review and save to apply.');
+                                        }}
+                                    >
+                                        Restore defaults in form
+                                    </button>
+                                </div>
+                            </fieldset>
+                            <details className="text-xs text-content-muted">
+                                <summary className="cursor-pointer">Deployment settings · read only</summary>
+                                <p className="mt-2">
+                                    These define observation history or process structure and require a coordinated
+                                    restart.
+                                </p>
+                                <ul className="mt-2">
+                                    {Object.entries(data.restartOnly).map(([key, value]) => (
+                                        <li key={key}>
+                                            {key}: {value}
+                                        </li>
+                                    ))}
+                                </ul>
+                            </details>
+                            <details className="text-xs text-content-muted">
+                                <summary className="cursor-pointer">Recent changes ({data.history.length})</summary>
+                                <ul className="space-y-2 mt-3">
+                                    {[...data.history].reverse().map(h => (
+                                        <li key={h.revision}>
+                                            Revision {h.revision} · {new Date(h.at).toLocaleString()} · {h.actor}
+                                            <button
+                                                type="button"
+                                                className="ml-3 underline"
+                                                disabled={busy || !data.editable}
+                                                onClick={() => {
+                                                    setDraft({ ...data.defaults, ...(h.effective ?? h.overrides) });
+                                                    setAcknowledged(false);
+                                                    setNotice(
+                                                        `Revision ${h.revision} loaded into the form. Review and save to apply.`
+                                                    );
+                                                }}
+                                            >
+                                                Load into form
+                                            </button>
+                                        </li>
+                                    ))}
+                                </ul>
+                            </details>
+                        </>
+                    )}
+                </div>
+            )}
+        </section>
+    );
+}

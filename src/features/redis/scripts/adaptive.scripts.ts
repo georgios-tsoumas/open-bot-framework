@@ -83,7 +83,17 @@ export const reserveAdaptive = `${clock}${finish}
           local outage=model.equilibrium and model.equilibrium.mode=='outage'
           -- Reconcile persisted models before issuing a permit. The floor is shared,
           -- not multiplied by workers, and does not add burst tokens.
-          local minimum=cjson.decode(ARGV[1]).minimumRate or 10
+          local incoming=cjson.decode(ARGV[1])
+          local minimum=incoming.minimumRate or 10
+          -- An older worker cache cannot undo an already applied newer revision.
+          if (model.settingsRevision or 0)>(incoming.settingsRevision or 0) and model.tuning then
+            minimum=model.tuning.minimumRate
+            ARGV[4]=tostring(model.tuning.replyTimeoutMs)
+            ARGV[7]=tostring(model.tuning.maxPending)
+            if not model.tuning.enabled then
+              redis.call('ZREM',KEYS[7],KEYS[3]); redis.call('ZREM',KEYS[8],KEYS[3]); return 0
+            end
+          end
           if model.minimumRate~=minimum or model.rate<minimum then
             local previous=raw
             model.minimumRate=minimum; model.rate=math.max(minimum,model.rate)

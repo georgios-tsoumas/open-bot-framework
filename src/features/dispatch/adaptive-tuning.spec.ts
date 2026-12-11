@@ -1,0 +1,62 @@
+import { ConfigService } from '@nestjs/config';
+import { tuningDefaults, tuningFields, validateTuning } from './adaptive-tuning';
+import { initialModel } from './adaptive-policy';
+import { initialEquilibrium, paceEquilibrium } from './equilibrium-policy';
+
+describe('advanced tuning validation', () => {
+    const defaults = tuningDefaults();
+    it('matches every default and supports clearing all overrides', () => {
+        expect(validateTuning({}, defaults)).toEqual({});
+        expect(validateTuning(defaults, defaults)).toEqual(defaults);
+        expect(
+            tuningDefaults(new ConfigService({ BOT_ADAPTIVE_ENABLED: true, BOT_ADAPTIVE_MIN_RATE: 20 })).minimumRate
+        ).toBe(20);
+    });
+    it.each(Object.keys(tuningFields))('rejects non-finite/out-of-range %s', key => {
+        const field = tuningFields[key as keyof typeof tuningFields];
+        for (const value of [NaN, Infinity, field.min - 1, field.max + 1, '12', null])
+            expect(() => validateTuning({ [key]: value }, defaults)).toThrow();
+    });
+    it('rejects unknown keys, ambiguous booleans and incompatible ranges', () => {
+        for (const value of [
+            [],
+            null,
+            { enabled: 'true' },
+            { arbitrary: 1 },
+            { minimumRate: 9 },
+            { minimumRate: 20 },
+            { discoveryMinimumPercent: 50 },
+            { recoveryMinimumPercent: 90 },
+            { recentHalfLifeMs: 300000 }
+        ])
+            expect(() => validateTuning(value, defaults)).toThrow();
+    });
+    it('changes the actual discovery decision without editing code or resetting learning', () => {
+        const model = {
+            ...initialModel(30, 10),
+            tuning: { ...defaults, enabled: true, discoveryMaximumPercent: 10, discoveryBoostPercent: 10 },
+            equilibrium: {
+                ...initialEquilibrium(30),
+                baselineMs: 8000,
+                recentMs: 8000,
+                healthySince: 1000,
+                lastSampleWindow: 20
+            }
+        };
+        const next = paceEquilibrium(model, {
+            now: 100000,
+            window: 50,
+            windowMs: 2000,
+            sent: 180,
+            ok: 60,
+            demand: 100,
+            waiting: 100,
+            bins: {},
+            currentRps: 30,
+            pending: 240,
+            agedPending: 0
+        });
+        expect(next.rate).toBeCloseTo(33);
+        expect(next.equilibrium!.baselineMs).toBe(8000);
+    });
+});

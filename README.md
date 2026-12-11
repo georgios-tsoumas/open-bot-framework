@@ -61,6 +61,7 @@ Bots and chat front ends built for Microsoft Bot Framework expect two HTTP surfa
 - **Experimental adaptive delivery** (opt-in): learns a per-bot sending rate from actual reply delay and failure rate. Enabling it includes reply-pressure protection and bounded recovery toward recently proven capacity, with optional elastic worker slots.
 - **Horizontally scalable gateways**: replies are stored in Redis streams and fanned out by pub/sub, so any replica can receive a bot callback and any gateway can hold the client's socket. Reconnecting clients replay what they missed.
 - **Operations dashboard at `/`**: per-connection throughput, actual reply latency, backpressure, decision reasons and fleet capacity, with bounded shared Redis history. See [the dashboard guide](docs/operations-dashboard.md).
+- **Advanced live tuning**: review and save per-connection adaptive rate, recovery, backoff and learning settings from Operations without a release. Includes persistent revisions, history and a minimum 10 msg/s allowance. See [advanced settings](docs/operations-dashboard.md#advanced-throughput-settings).
 - **Admin UI** (React + Vite) served by the API, plus an admin REST API protected by a bcrypt-hashed admin password and JWT.
 - **Attachments** stored in any S3-compatible object store.
 - **Database agnostic schema**: TypeORM migrations for PostgreSQL and MySQL, run automatically at API startup.

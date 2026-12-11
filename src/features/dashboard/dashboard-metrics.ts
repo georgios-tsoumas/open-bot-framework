@@ -89,6 +89,8 @@ export function connectionSample(
         at: now,
         controllerAt: (g?.lastWindow ?? model.lastWindow) >= 0 ? (g?.lastWindow ?? model.lastWindow) * windowMs : null,
         allowance: model.rate,
+        adaptiveEnabled: model.tuning?.enabled ?? true,
+        settingsRevision: model.settingsRevision ?? 0,
         controller: e ? 'equilibrium' : 'legacy',
         healthyAverage: e?.healthyRate ?? null,
         learnedReplyMs: e?.baselineMs ?? null,
