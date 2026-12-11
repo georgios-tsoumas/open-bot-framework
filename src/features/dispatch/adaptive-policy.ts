@@ -58,6 +58,8 @@ export interface ReplyGuardState {
     revalidations: number;
 }
 export interface AdaptiveModel {
+    /** Configured per-connection admission floor; older policy fixtures may omit it. */
+    minimumRate?: number;
     recovery?: RecoveryState;
     guard?: ReplyGuardState;
     errorProbe?: ErrorProbeState;
@@ -127,9 +129,14 @@ export interface ReplyObservation {
     /** Redis current window at decision time, not the old cohort's window. */
     observedWindow?: number;
 }
-export function initialModel(rate: number): AdaptiveModel {
+export function withMinimumRate(model: AdaptiveModel, minimumRate: number): AdaptiveModel {
+    return { ...model, minimumRate, rate: Math.max(minimumRate, model.rate) };
+}
+
+export function initialModel(rate: number, minimumRate = 0.1): AdaptiveModel {
     return {
-        rate,
+        rate: Math.max(minimumRate, rate),
+        minimumRate,
         baselineMs: 0,
         previousReplyMs: 0,
         updates: 0,
@@ -271,7 +278,7 @@ export function learnReplySurface(model: AdaptiveModel, observation: ReplyObserv
         resetEvidence(p);
         reason = 'incomplete-correlation-hold';
     }
-    next.rate = Math.max(0.1, target);
+    next.rate = Math.max(model.minimumRate ?? 0.1, target);
     if (next.rate !== model.rate) {
         p.changedWindow = observedWindow;
         // Keep the delay history across upward probes to see a gradual climb.

@@ -134,7 +134,7 @@ export function guardReplyPressure(
     if (g.warningWindows >= 2) {
         const keep = pressureKeepFraction(measureReplyAge(next.recovery?.replyProfile, o.sentAges, o.pendingAges));
         if (next.recovery) next.recovery.pressureKeepFraction = keep;
-        target = Math.max(0.1, Math.min(model.rate * 0.85, g.sentRps * keep));
+        target = Math.max(model.minimumRate ?? 0.1, Math.min(model.rate * 0.85, g.sentRps * keep));
         reason = excessPending
             ? 'excess-pending-replies-retreat'
             : oldPending
@@ -142,7 +142,10 @@ export function guardReplyPressure(
               : 'broad-reply-delay-retreat';
     } else if (g.unusedWindows >= 3) {
         // Revalidate an UNUSED allowance, not a learned permanent capacity cap.
-        target = Math.min(model.rate, Math.max(0.1, g.sentRps * 1.35, freshCapacity(next.recovery, o.now)));
+        target = Math.min(
+            model.rate,
+            Math.max(model.minimumRate ?? 0.1, g.sentRps * 1.35, freshCapacity(next.recovery, o.now))
+        );
         reason = 'revalidating-unused-allowance';
         if (target < model.rate) g.revalidations++;
     }

@@ -37,8 +37,8 @@ local function finish(marker,key,outcome,latency)
       local model=cjson.decode(rawModel)
       local p=model.errorProbe or {generation=0,lastLossGeneration=-1,changedWindow=-1,healthyWindows=0,messages=0,settling=0,retreats=0}
       if marker.generation > p.lastLossGeneration then
-        local target=math.max(0.1,math.min(model.rate,marker.allowance*(1-marker.lossBackoff/100)))
-        if target < model.rate then
+        local target=math.max(model.minimumRate or 10,math.min(model.rate,marker.allowance*(1-marker.lossBackoff/100)))
+        if target <= model.rate then
           local t=redis.call('TIME'); local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000)
           p.lastLossGeneration=marker.generation; p.generation=p.generation+1
           p.changedWindow=math.floor(now/marker.windowMs); p.settling=marker.settlingWindows; p.cooldownUntil=now+marker.windowMs
@@ -80,6 +80,16 @@ export const reserveAdaptive = `${clock}${finish}
           end
           local raw=redis.call('GET',KEYS[1]); if not raw then raw=ARGV[1]; redis.call('SET',KEYS[1],raw,'PX',ARGV[5]) end
           local model=cjson.decode(raw)
+          -- Reconcile persisted models before issuing a permit. The floor is shared,
+          -- not multiplied by workers, and does not add burst tokens.
+          local minimum=cjson.decode(ARGV[1]).minimumRate or 10
+          if model.minimumRate~=minimum or model.rate<minimum then
+            local previous=raw
+            model.minimumRate=minimum; model.rate=math.max(minimum,model.rate)
+            raw=cjson.encode(model)
+            recordDecision(KEYS[1],previous,raw)
+            redis.call('SET',KEYS[1],raw,'PX',ARGV[5])
+          end
           redis.call('ZADD',KEYS[6],now,ARGV[2]); redis.call('PEXPIRE',KEYS[6],ARGV[5])
           -- FIFO permits across replicas. Queue entries contain only request keys,
           -- not delivery payloads; Kafka still owns durable delivery and ordering.

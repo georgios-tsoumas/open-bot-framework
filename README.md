@@ -513,7 +513,8 @@ Rate-limit counters live in Redis, so limits hold across replicas.
 | --- | --- | --- |
 | `BOT_ADAPTIVE_ENABLED` | `false` | Enables learned per-connection rate control. Replaces the static rate cap when on. |
 | `BOT_ADAPTIVE_STRATEGY` | `errors` | `errors` (error-boundary discovery) or `latency` (previous latency-retreat policy). |
-| `BOT_ADAPTIVE_INITIAL_RATE` | `8` | Starting probe rate per bot connection. |
+| `BOT_ADAPTIVE_MIN_RATE` | `10` | Minimum adaptive allowance per bot connection, shared across replicas. May be raised, but cannot be below 10 messages/sec. |
+| `BOT_ADAPTIVE_INITIAL_RATE` | `10` | Starting probe rate per bot connection; raised to the minimum if configured lower. |
 | `BOT_ADAPTIVE_GUARD_ENABLED` | `true` | Includes reply-pressure protection and recovery in adaptive `errors` mode. Set `false` for the previous error-only policy. |
 | `BOT_ADAPTIVE_SLOW_REPLY_GRACE_MS` | `15000` | Age warning for pending replies; does not classify them as failures. |
 | `BOT_ADAPTIVE_REPLY_TIMEOUT_MS` | `30000` | Deadline for a missing actual bot reply. |
@@ -521,6 +522,8 @@ Rate-limit counters live in Redis, so limits hold across replicas.
 | `DISPATCH_ELASTIC_ENABLED` | `false` | Elastic worker slots between `DISPATCH_CONCURRENCY` and `DISPATCH_MAX_CONCURRENCY`. |
 | `DISPATCH_MAX_CONCURRENCY` | `max(DISPATCH_CONCURRENCY, 64)` | Upper bound for elastic slots. |
 | `DISPATCH_WORKER_RSS_LIMIT_MB` | `256` | Worker memory pressure threshold for elastic scaling. |
+
+Adaptive allowance never falls below **10 messages/sec per bot connection** by default, including failure backoff, reply-pressure retreats, quiet-traffic revalidation, and the legacy latency policy. Existing Redis models below the floor are repaired automatically without clearing learned history. The floor limits throttling; it neither guarantees 10 replies/sec nor forces traffic without demand. It also means adaptive rate control cannot protect a bot by pacing below that minimum; pending limits, retry backoff, and cooldowns still apply. Use the same `BOT_ADAPTIVE_MIN_RATE` on every replica.
 
 Set only `BOT_ADAPTIVE_ENABLED=true` to activate adaptive delivery with these code defaults; additional adaptive environment variables are optional overrides. Exploration and recovery steps are at most 25%, limited further by a budget for extra outstanding replies; both require fresh healthy evidence. Small probes retain statistical evidence, and quiet traffic retains recent demonstrated capacity. A learned reply-age distribution distinguishes expected slow LLM replies from an excess of pending replies, alongside the 15-second warning grace. Neither shortens the 30-second reply deadline. Elastic worker slots remain a separate opt-in.
 

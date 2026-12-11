@@ -10,7 +10,8 @@ it('enables guarded recovery with only BOT_ADAPTIVE_ENABLED', () => {
     expect(adaptive.enabled).toBe(true);
     expect(adaptive.strategy).toBe('errors');
     expect(adaptive.guardEnabled).toBe(true);
-    expect(adaptive.initialRate).toBe(8);
+    expect(adaptive.initialRate).toBe(10);
+    expect(adaptive.minimumRate).toBe(10);
     expect(adaptive.windowMs).toBe(2000);
     expect(adaptive.slowReplyGraceMs).toBe(15000);
     expect(adaptive.replyTimeoutMs).toBe(30000);
@@ -30,4 +31,10 @@ it('preserves explicit error-only and legacy latency rollback settings', () => {
     const legacy = controller({ BOT_ADAPTIVE_ENABLED: 'true', BOT_ADAPTIVE_STRATEGY: 'latency' });
     expect(legacy.strategy).toBe('latency');
     expect(legacy.guardEnabled).toBe(false);
+});
+
+it('raises old initial-rate settings to the floor and permits a higher shared floor', () => {
+    expect(controller({ BOT_ADAPTIVE_INITIAL_RATE: 8 }).initialRate).toBe(10);
+    expect(controller({ BOT_ADAPTIVE_MIN_RATE: 20 }).initialRate).toBe(20);
+    expect(() => controller({ BOT_ADAPTIVE_MIN_RATE: 9 })).toThrow('Invalid BOT_ADAPTIVE_MIN_RATE');
 });

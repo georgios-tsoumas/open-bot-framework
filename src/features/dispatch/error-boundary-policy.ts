@@ -78,7 +78,10 @@ export function learnErrorBoundary(
         // Fallback for pre-upgrade markers. Normally finish() already reacted and
         // fenced this cohort; its final accounting must not apply a second cut.
         if (current) {
-            target = Math.max(0.1, Math.min(model.rate, applied * (1 - options.backoffPercent / 100)));
+            target = Math.max(
+                model.minimumRate ?? 0.1,
+                Math.min(model.rate, applied * (1 - options.backoffPercent / 100))
+            );
             probe.lastLossGeneration = probe.generation;
             probe.boundaryRate = applied;
             probe.settling = options.settlingWindows;
@@ -145,6 +148,7 @@ export function learnErrorBoundary(
             }
         }
     }
+    target = Math.max(model.minimumRate ?? 0.1, target);
     if (Math.abs(target - model.rate) <= rateEpsilon) target = model.rate;
     next.rate = target;
     if (target < model.rate && model.guard) {

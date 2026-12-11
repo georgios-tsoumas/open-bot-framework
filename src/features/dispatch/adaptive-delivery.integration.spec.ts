@@ -121,6 +121,64 @@ integration('adaptive actual-reply correlation and distributed learning', () => 
         expect(await redis.hget(`${base}:generation:0`, 'ok')).toBe('1');
         expect(await redis.zcard(`${base}:pending`)).toBe(0);
     });
+    it.each(['errors', 'latency'] as const)(
+        'repairs a persisted 0.1 allowance on admission in %s mode',
+        async strategy => {
+            const c = new ConfigService({ BOT_ADAPTIVE_ENABLED: 'true', BOT_ADAPTIVE_STRATEGY: strategy });
+            a = new AdaptiveDelivery(redis, c, prefix);
+            b = new AdaptiveDelivery(peer, c, prefix);
+            const item = data(),
+                base = a.key(item);
+            await redis.set(`${base}:model`, JSON.stringify({ rate: 0.1, successes: 42, failures: 16, cells: {} }));
+            expect(await a.acquire(item)).toBe(0);
+            const model = JSON.parse((await redis.get(`${base}:model`))!) as AdaptiveModel;
+            expect(model.rate).toBe(10);
+            expect(model.minimumRate).toBe(10);
+            expect(model.successes).toBe(42);
+            expect(model.failures).toBe(16);
+            await b.fail(item);
+            expect((JSON.parse((await redis.get(`${base}:model`))!) as AdaptiveModel).rate).toBe(10);
+        }
+    );
+    it.each(['errors', 'latency'] as const)(
+        'repairs a registered idle model without completed cohorts in %s mode',
+        async strategy => {
+            const c = new ConfigService({ BOT_ADAPTIVE_ENABLED: 'true', BOT_ADAPTIVE_STRATEGY: strategy });
+            a = new AdaptiveDelivery(redis, c, prefix);
+            const item = data();
+            await a.acquire(item);
+            await a.fail(item, true);
+            const base = a.key(item);
+            const model = JSON.parse((await redis.get(`${base}:model`))!) as AdaptiveModel;
+            model.rate = 0.1;
+            delete model.minimumRate;
+            await redis.set(`${base}:model`, JSON.stringify(model));
+            await redis.del(`${base}:cohorts`);
+            await a.tick();
+            expect((JSON.parse((await redis.get(`${base}:model`))!) as AdaptiveModel).rate).toBe(10);
+        }
+    );
+    it('keeps atomic cross-replica failures above the floor and fences fresh failures at the floor', async () => {
+        const c = errors();
+        c.set('BOT_ADAPTIVE_REPLY_TIMEOUT_MS', 30000);
+        a = new AdaptiveDelivery(redis, c, prefix);
+        b = new AdaptiveDelivery(peer, c, prefix);
+        let lastGeneration = -1;
+        for (let n = 0; n < 12; n++) {
+            const item = data();
+            const deadline = Date.now() + 3000;
+            while (await a.acquire(item)) {
+                if (Date.now() > deadline) throw new Error('Admission did not recover after cooldown');
+                await sleep(20);
+            }
+            await b.fail(item);
+            const model = JSON.parse((await redis.get(`${a.key(item)}:model`))!) as AdaptiveModel;
+            expect(model.rate).toBeGreaterThanOrEqual(10);
+            expect(model.errorProbe!.generation).toBeGreaterThan(lastGeneration);
+            lastGeneration = model.errorProbe!.generation;
+            if (n >= 6) expect(model.rate).toBe(10);
+        }
+    });
     it('records actual replies once with bounded signal keys, excluding typing and replay', async () => {
         a = new AdaptiveDelivery(redis, guarded(), prefix);
         b = new AdaptiveDelivery(peer, guarded(), prefix);
@@ -445,7 +503,7 @@ integration('adaptive actual-reply correlation and distributed learning', () => 
         const restarted = new AdaptiveDelivery(peer, fixtureConfig, prefix);
         await restarted.tick();
         const recovered = JSON.parse((await redis.get(key))!) as AdaptiveModel;
-        expect(recovered.rate).toBeCloseTo(7);
+        expect(recovered.rate).toBe(10); // Learned recommendations cannot override the admission floor.
         expect(recovered.surfacePrediction).toBeCloseTo(7);
         const other = data('independent');
         await restarted.acquire(other);
