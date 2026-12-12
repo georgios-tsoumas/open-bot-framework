@@ -1,6 +1,15 @@
 import { adaptiveDecision } from './adaptive-telemetry';
 // Atomic Redis operations. Keep policy decisions in the TypeScript services.
 const clock = `local t=redis.call('TIME'); local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000);`;
+// Preserve the prior model at whichever atomic writer wins the upgrade.
+const backupUpgrade = `
+local function backupUpgrade(key,beforeRaw,afterRaw,ttl)
+  local okBefore,before=pcall(cjson.decode,beforeRaw); local okAfter,after=pcall(cjson.decode,afterRaw)
+  if okBefore and okAfter and type(before)=='table' and type(after)=='table' and after.operator and not before.operator then
+    redis.call('SET',key..':pre-operator',beforeRaw,'PX',ttl,'NX')
+  end
+end
+`;
 // All terminal outcomes update the cohort once, including missing actual replies.
 const finish = `${adaptiveDecision}
 local function finish(marker,key,outcome,latency)
@@ -255,8 +264,9 @@ export const readCohort = `${clock}${finish}
                       end
                       return {model}`;
 
-export const commitCohort = `${adaptiveDecision}
+export const commitCohort = `${adaptiveDecision}${backupUpgrade}
                       if redis.call('GET',KEYS[1])~=ARGV[1] or redis.call('GET',KEYS[2])~=ARGV[2] then return 0 end
+                      backupUpgrade(KEYS[1],ARGV[1],ARGV[3],ARGV[4])
                       recordDecision(KEYS[1],ARGV[1],ARGV[3])
                       redis.call('SET',KEYS[1],ARGV[3],'PX',ARGV[4]); redis.call('DEL',KEYS[2]); redis.call('ZREM',KEYS[3],KEYS[2]); return 1`;
 
@@ -323,9 +333,8 @@ export const readPressure = `${clock}
           o.generationStartedAt=tonumber(values[5]) or 0
           return {raw,cjson.encode(o)}`;
 
-export const commitModel = `${adaptiveDecision}if redis.call('GET',KEYS[1])~=ARGV[1] then return 0 end
-             local okBefore,before=pcall(cjson.decode,ARGV[1]); local okAfter,after=pcall(cjson.decode,ARGV[2])
-             if okBefore and okAfter and type(before)=='table' and type(after)=='table' and after.operator and not before.operator then redis.call('SET',KEYS[1]..':pre-operator',ARGV[1],'PX',ARGV[3],'NX') end
+export const commitModel = `${adaptiveDecision}${backupUpgrade}if redis.call('GET',KEYS[1])~=ARGV[1] then return 0 end
+             backupUpgrade(KEYS[1],ARGV[1],ARGV[2],ARGV[3])
              recordDecision(KEYS[1],ARGV[1],ARGV[2])
              redis.call('SET',KEYS[1],ARGV[2],'PX',ARGV[3]); return 1`;
 

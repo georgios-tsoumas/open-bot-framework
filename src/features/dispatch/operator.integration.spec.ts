@@ -144,4 +144,33 @@ integration('operator shared runtime', () => {
         expect(model.successes).toBe(300);
         expect(JSON.parse((await redis.get(`${base}:model:pre-operator`))!)).toEqual(old);
     });
+    it('backs up the original model when a completed cohort wins the first upgrade', async () => {
+        const data = item(),
+            base = a.key(data),
+            old = initialModel(90);
+        const window = Math.floor(Date.now() / 2000) - 2;
+        const cohort = `${base}:cohort:${window}`;
+        await redis.set(`${base}:model`, JSON.stringify(old));
+        await redis.zadd(`${prefix}:adaptive:v1:registry`, Date.now(), base);
+        await redis.set(
+            cohort,
+            JSON.stringify({
+                window,
+                windowMs: 2000,
+                sent: 1,
+                done: 1,
+                ok: 1,
+                failed: 0,
+                skipped: 0,
+                latencySum: 500,
+                allowanceSum: 90,
+                demand: 0
+            })
+        );
+        await redis.zadd(`${base}:cohorts`, window, cohort);
+        await Promise.all([a.tick(), b.tick()]);
+        expect((await read(base)).operator).toBeDefined();
+        expect(JSON.parse((await redis.get(`${base}:model:pre-operator`))!)).toEqual(old);
+        expect(await redis.exists(cohort)).toBe(0);
+    });
 });

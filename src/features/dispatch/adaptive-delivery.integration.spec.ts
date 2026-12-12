@@ -10,7 +10,13 @@ import { RedisCommands } from '../redis/redis-commands';
 import { initialEquilibrium } from './equilibrium-policy';
 const integration = process.env.OBF_TEST_REDIS_URI ? describe : describe.skip;
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-const previousEquilibriumFlag = process.env.BOT_ADAPTIVE_EQUILIBRIUM_EXPERIMENT;
+// ConfigService.set also writes process.env. Isolate cases so a previous strategy
+// selection cannot make a supposed default-controller test exercise another policy.
+const adaptiveEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith('BOT_ADAPTIVE_')));
+function restoreAdaptiveEnv() {
+    for (const key of Object.keys(process.env)) if (key.startsWith('BOT_ADAPTIVE_')) delete process.env[key];
+    Object.assign(process.env, adaptiveEnv);
+}
 integration('adaptive actual-reply correlation and distributed learning', () => {
     let redis: Redis, peer: Redis, prefix: string, a: AdaptiveDelivery, b: AdaptiveDelivery;
     const config = () =>
@@ -36,8 +42,7 @@ integration('adaptive actual-reply correlation and distributed learning', () => 
         await redis.ping();
     });
     afterEach(async () => {
-        if (previousEquilibriumFlag === undefined) delete process.env.BOT_ADAPTIVE_EQUILIBRIUM_EXPERIMENT;
-        else process.env.BOT_ADAPTIVE_EQUILIBRIUM_EXPERIMENT = previousEquilibriumFlag;
+        restoreAdaptiveEnv();
         const keys = await redis.keys(`${prefix}:*`);
         if (keys.length) await redis.del(...keys);
         await Promise.all([redis.quit(), peer.quit()]);
@@ -140,9 +145,9 @@ integration('adaptive actual-reply correlation and distributed learning', () => 
         await reply(item);
         const base = a.key(item);
         const model = JSON.parse((await redis.get(`${base}:model`))!) as AdaptiveModel;
-        expect(model.equilibrium?.mode).toBe('normal');
-        expect(a.strategy).toBe('equilibrium');
-        expect(a.equilibriumEnabled).toBe(true);
+        expect(model.operator?.mode).toBe('ramp');
+        expect(a.strategy).toBe('operator');
+        expect(a.operatorEnabled).toBe(true);
         expect(await redis.hget(`${base}:generation:0`, 'ok')).toBe('1');
         expect(await redis.zcard(`${base}:pending`)).toBe(0);
     });
@@ -623,8 +628,8 @@ integration('adaptive actual-reply correlation and distributed learning', () => 
         expect(await redis.zcard(`${base}:admission`)).toBe(0);
         expect(await redis.zcard(`${base}:pending`)).toBe(0);
     });
-    it('defaults to error-boundary probing and validates the new controls', () => {
-        expect(new AdaptiveDelivery(redis, new ConfigService(), prefix).strategy).toBe('errors');
+    it('defaults to operator probing and validates strategy controls', () => {
+        expect(new AdaptiveDelivery(redis, new ConfigService(), prefix).strategy).toBe('operator');
         expect(new AdaptiveDelivery(redis, new ConfigService(), prefix).guardEnabled).toBe(false);
         for (const [key, value] of [
             ['BOT_ADAPTIVE_STRATEGY', 'other'],
