@@ -1,3 +1,5 @@
+> This documents the explicit `equilibrium` strategy. OBF 2.2.0 defaults to the [operator policy](operator-policy-plan.md).
+
 # Default adaptive delivery
 
 `BOT_ADAPTIVE_ENABLED=true` selects the equilibrium controller. No additional flag is required. The initial allowance and hard minimum are 10 messages/second per bot connection, shared by every worker through Redis. Allowance is a ceiling, not a guaranteed achieved rate or a requirement to generate traffic. Elastic worker slots remain independently configured.

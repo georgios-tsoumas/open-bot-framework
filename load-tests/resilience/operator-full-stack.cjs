@@ -12,7 +12,7 @@ async function main() {
     const workload=profile(kind==='healthy'?'mixed':kind,kind==='healthy'?80:38);
     const options={ operator:true, freshDemand:true, operatorWorkload:workload,
         arrivalPlan:plan(workload).map((v,n)=>({seconds:v.at/1000,flow:v.flow,trace:`operator-${n}`})),
-        kind:'healthy-jitter', adaptive:true, ackMs:3, replyMs:11000, capacity:38,
+        kind:'healthy-jitter', adaptive:true, ackMs:3, replyMs:11000, capacity:workload.phases[0].capacity,
         workers:12,workerReplicas:2,partitions:32,windowMs:2000,initialRate:20,
         replyTimeoutMs:30000,clientReplyWaitMs:31000,dispatchTimeoutMs:60000,seconds:600 };
     fs.writeFileSync(path.join(output,'manifest.json'),JSON.stringify(options,null,2));
