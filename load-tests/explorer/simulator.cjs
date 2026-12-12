@@ -75,14 +75,19 @@ class Evidence {
 }
 const percentile = (a, q) => a.length ? [...a].sort((a, b) => a - b)[Math.min(a.length - 1, Math.floor(a.length * q))] : 0;
 
-function simulate({ overrides = {}, scenario = 'mixed', seed = 1, trace = false, durationMs, capacity, controllerPhaseMs } = {}) {
+function simulate({ overrides = {}, scenario = 'mixed', seed = 1, trace = false, durationMs, capacity, controllerPhaseMs, strategy = 'equilibrium', workload = null, emergency = null, referenceRate = null } = {}) {
     const tuning = { ...tuningDefaults(), ...saved, ...overrides };
     validateTuning(tuning, tuningDefaults());
     const rng = random(seed), events = new Events();
     const offset = controllerPhaseMs ?? Math.floor(rng() * 2000);
     const evidence = new Evidence(2000, offset);
     let model = { ...initialModel(tuning.initialRate, 10), tuning, equilibrium: initialEquilibrium(tuning.initialRate) };
-    const duration = durationMs || (scenario === 'mixed' ? 600000 : scenario === 'quiet' ? 480000 : 240000);
+    const duration = durationMs || workload?.durationMs || (scenario === 'mixed' ? 600000 : scenario === 'quiet' ? 480000 : 240000);
+    const { initialOperator, operate } = strategy === 'operator' ? require('./operator-policy.cjs') : {};
+    let operator = strategy === 'operator' ? initialOperator(tuning.initialRate) : null;
+    if (referenceRate) model.rate = referenceRate;
+    const incoming = [], replies = [], sendTimes = [];
+    let httpErrors = 0, missingTimeouts = 0, confirmedSafeRate = 0;
     const queue = [], records = [], history = [], arrivals = [], workers = new Set();
     let now = 0, tokens = 1, stamp = 0, wakeAt = Infinity, seq = 0, pending = 0, attempts = 0, rejections = 0, samples = 0;
     let minRate = model.rate, maxRate = model.rate, variance = 0, previousRate = model.rate, gateClosed = 0, normalRecovery = 0;
@@ -103,6 +108,7 @@ function simulate({ overrides = {}, scenario = 'mixed', seed = 1, trace = false,
     function offer(item) {
         const r = { id: seq++, ...item, offered: now, attempts: 0, ready: now, queued: true };
         records.push(r); queue.push(r);
+        if (workload) incoming.push(now);
         schedule(now + deadlineMs, () => {
             if (!r.acked && !r.completed) { r.queued = false; if (r.marker && evidence.finish(r.marker, now, 'skipped')) pending--; complete(r, 'deadline'); wake(now); }
         });
@@ -110,6 +116,7 @@ function simulate({ overrides = {}, scenario = 'mixed', seed = 1, trace = false,
     }
     function bot(r) {
         const seconds = now / 1000;
+        if (workload) return require('./operator-workload.cjs').behavior(workload, r, now, arrivals.length, seed);
         if (scenario === 'mixed') return botBehavior({ flow: r.flow, trace: seed === 0 ? r.trace : `${r.trace}:seed-${seed}` }, seconds, true);
         const normalCapacity = capacity || (scenario === 'slow-capacity' ? 40 : 24);
         const limit = seconds >= 60 && seconds < 100 ? Math.round(normalCapacity * 2 / 3) : normalCapacity;
@@ -123,13 +130,14 @@ function simulate({ overrides = {}, scenario = 'mixed', seed = 1, trace = false,
         r.marker = evidence.admit(now, model.rate, queue.some(q => q.queued) ? 1 : 0); pending++;
         const marker = r.marker;
         const dispatchAt = now;
+        if (workload) { r.firstSentAt ??= now; sendTimes.push(now); }
         arrivals.push(now); while (arrivals.length && arrivals[0] < now - 1000) arrivals.shift();
         const result = bot(r);
-        schedule(now + tuning.replyTimeoutMs, () => { if (evidence.finish(marker, now, 'failed')) pending--; });
-        if (result.fault === '502') {
+        schedule(now + tuning.replyTimeoutMs, () => { if (evidence.finish(marker, now, 'failed')) { pending--; missingTimeouts++; } });
+        if (result.fault === '502' || result.fault === 'reset') {
             rejections++;
             schedule(now + 3, () => {
-                if (evidence.finish(marker, now, 'failed')) pending--;
+                if (evidence.finish(marker, now, 'failed')) { pending--; httpErrors++; }
                 if (r.completed) return;
                 if (r.attempts >= 4) complete(r, 'http-failed');
                 else { const ceiling = Math.min(5000, 500 * 2 ** (r.attempts - 1)); r.ready = now + Math.ceil(ceiling / 2 + rng() * ceiling / 2); r.queued = true; queue.push(r); }
@@ -139,6 +147,7 @@ function simulate({ overrides = {}, scenario = 'mixed', seed = 1, trace = false,
             schedule(now + 3, () => { r.acked = now; workers.delete(r); pump(); });
             if (result.fault !== 'silent') schedule(now + result.replyMs, () => {
                 if (evidence.finish(marker, now, r.attempts > 1 ? 'skipped' : 'ok')) pending--;
+                if (workload) replies.push({ sentAt: dispatchAt, replyAt: now });
                 if (!r.completed) { r.replyAt = now; r.dispatchAt = dispatchAt; complete(r, 'ok'); }
             });
             schedule(now + 31003, () => { if (!r.completed) complete(r, 'missing'); });
@@ -171,20 +180,39 @@ function simulate({ overrides = {}, scenario = 'mixed', seed = 1, trace = false,
     function tick() {
         refill();
         const waiting = [...workers].filter(r => r.queued && r.ready <= now).length;
-        model = paceEquilibrium(model, evidence.pressure(now, waiting, pending));
-        for (let i = 0; i < 8; i++) { const o = evidence.read(now); if (!o) break; model = learnEquilibrium(model, o); }
+        if (strategy === 'equilibrium') model = paceEquilibrium(model, evidence.pressure(now, waiting, pending));
+        for (let i = 0; i < 8; i++) {
+            const o = evidence.read(now); if (!o) break;
+            if (strategy === 'equilibrium') model = learnEquilibrium(model, o);
+            else if (o.sent > 0 && o.ok === o.sent && !o.failed && !o.skipped)
+                confirmedSafeRate = Math.max(confirmedSafeRate, Math.min(o.allowanceSum / o.sent, o.sent * 1000 / o.windowMs));
+        }
+        if (operator) {
+            while (incoming.length && incoming[0] <= now - 1000) incoming.shift();
+            operator = operate(operator, {
+                now, demand: incoming.length, waiting: queue.filter(r => r.queued && !r.completed).length,
+                httpErrors, missingTimeouts, confirmedSafeRate,
+                postCutReplies: replies.filter(r => r.sentAt >= (operator.emergencyCutAt ?? Infinity)).length
+            }, emergency);
+            model.rate = operator.rate;
+        }
+        if (referenceRate) model.rate = referenceRate;
+        httpErrors = 0; missingTimeouts = 0;
         minRate = Math.min(minRate, model.rate); maxRate = Math.max(maxRate, model.rate);
         variance += Math.abs(model.rate - previousRate); previousRate = model.rate;
         if (scenario === 'mixed' && now >= 420000 && now <= 600000 && model.equilibrium.mode === 'normal') {
             normalRecovery++;
             if (model.equilibrium.recentMs > model.equilibrium.baselineMs * (1 + tuning.latencyTolerancePercent / 100)) gateClosed++;
         }
-        if (trace) history.push({ now, rate: model.rate, waiting, pending, ...model.equilibrium });
+        if (trace) history.push({ now, rate: model.rate, waiting, pending, ...model.equilibrium,
+            ...(workload ? { queue: queue.filter(r => r.queued && !r.completed).length, oldestWaitingMs: Math.max(0, now - (queue.find(r => r.queued && !r.completed)?.offered ?? now)) } : {}),
+            ...(operator ? { operator: { ...operator } } : {}) });
         samples++;
         pump();
         if (now < duration + 90000) schedule(now + 1000, tick);
     }
-    if (scenario === 'mixed') for (const item of arrivalPlan(true)) schedule(item.seconds * 1000, () => offer(item));
+    if (workload) for (const item of require('./operator-workload.cjs').plan(workload)) schedule(item.at, () => offer(item));
+    else if (scenario === 'mixed') for (const item of arrivalPlan(true)) schedule(item.seconds * 1000, () => offer(item));
     else if (scenario === 'boundary') for (let user = 0; user < 100; user++) schedule(user, () => offer({ user }));
     else if (scenario === 'quiet') for (let at = 0; at < duration; at += 60000) schedule(at, () => offer({}));
     else for (let at = 0; at < duration; at += 20) schedule(at, () => offer({}));
@@ -208,6 +236,21 @@ function simulate({ overrides = {}, scenario = 'mixed', seed = 1, trace = false,
         minRate, maxRate, finalRate: model.rate, rateVariationPerSecond: variance / (duration / 1000),
         rejectionFraction: rejections / Math.max(1, attempts), gateClosed, normalRecovery, eventCount,
         unresolved: records.filter(r => !r.completed).length,
+        ...(workload ? { strategy, phases: workload.phases.map(p => {
+            const arrivals = records.filter(r => r.offered >= p.start && r.offered < p.end);
+            const served = arrivals.filter(r => r.status === 'ok');
+            const inPeriodReplies = records.filter(r => r.replyAt >= p.start && r.replyAt < p.end);
+            const periodSends = sendTimes.filter(at => at >= p.start && at < p.end);
+            return { name: p.name, incomingRate: p.rate, capacity: p.capacity, requests: arrivals.length,
+                successful: served.length, failed: arrivals.length - served.length,
+                expired: arrivals.filter(r => r.status === 'deadline').length,
+                missing: arrivals.filter(r => r.status === 'missing').length,
+                failFast: arrivals.filter(r => r.status === 'fail-fast').length,
+                actualReplyRps: inPeriodReplies.length * 1000 / (p.end - p.start),
+                attemptedRps: periodSends.length * 1000 / (p.end - p.start),
+                queueP95Ms: percentile(served.map(r => r.dispatchAt - r.offered), .95),
+                replyP95Ms: percentile(served.map(r => r.replyAt - r.offered), .95) };
+        }), ...(operator ? { finalOperator: operator } : {}) } : {}),
         ...(trace ? { history, records } : {})
     };
     return result;
