@@ -5,7 +5,7 @@ import { AdaptiveDelivery, AdaptiveDispatch } from './adaptive-delivery';
 import { AdaptiveModel, initialModel } from './adaptive-policy';
 
 const integration = process.env.OBF_TEST_REDIS_URI ? describe : describe.skip;
-integration('default controller upgrade with shared Redis', () => {
+integration('explicit equilibrium controller upgrade with shared Redis', () => {
     let redis: Redis, peer: Redis, prefix: string;
     beforeEach(() => {
         redis = new Redis(process.env.OBF_TEST_REDIS_URI!);
@@ -17,7 +17,7 @@ integration('default controller upgrade with shared Redis', () => {
         if (keys.length) await redis.del(...keys);
         await Promise.all([redis.quit(), peer.quit()]);
     });
-    const config = () => new ConfigService({ BOT_ADAPTIVE_ENABLED: 'true' });
+    const config = () => new ConfigService({ BOT_ADAPTIVE_ENABLED: 'true', BOT_ADAPTIVE_STRATEGY: 'equilibrium' });
     const item = (): AdaptiveDispatch => ({
         botConnectionId: 'one',
         endpoint: 'http://isolated.invalid',

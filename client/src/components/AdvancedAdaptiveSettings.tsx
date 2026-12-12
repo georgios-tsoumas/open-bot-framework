@@ -108,6 +108,14 @@ export function AdvancedAdaptiveSettings({ botId }: { botId: string }) {
                             overload the bot; shorter deadlines can classify legitimate slow work as failures.
                         </p>
                     </div>
+                    {data?.restartOnly.strategy === 'operator' && (
+                        <p className="text-xs text-content-muted">
+                            Operator policy: +2 msg/s each second during discovery; +2 every 2 seconds near capacity.
+                            Persistent transport errors retreat by 2; missing replies cut 10, at most every 5 seconds.
+                            Recovery requires 10 clean seconds and actual replies after the cut. Only applicable
+                            controls are shown below.
+                        </p>
+                    )}
                     {error && (
                         <p role="alert" className="text-sm text-red-500">
                             {error}

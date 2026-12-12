@@ -122,7 +122,7 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
                             Number(values[3][1]),
                             Number(values[4][1]),
                             this.adaptive.windowMs,
-                            this.adaptive.guardEnabled || this.adaptive.equilibriumEnabled,
+                            this.adaptive.guardEnabled || this.adaptive.liveSettingsEnabled,
                             now
                         );
                         await this.append(`${base}:history`, point);
@@ -158,12 +158,12 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
             adaptiveEnabled: tuning?.enabled ?? this.adaptive.enabled,
             deliveryMode: selected?.useDummyEndpoint
                 ? 'dummy'
-                : this.adaptive.equilibriumEnabled
+                : this.adaptive.liveSettingsEnabled
                   ? tuning?.enabled
                       ? 'adaptive'
                       : 'fixed'
                   : 'deployment',
-            fixedRate: this.adaptive.equilibriumEnabled && tuning && !tuning.enabled ? tuning.fixedRate : null,
+            fixedRate: this.adaptive.liveSettingsEnabled && tuning && !tuning.enabled ? tuning.fixedRate : null,
             stackMode: this.stack.enabled,
             bots: bots.map(({ id, handle, useDummyEndpoint }) => ({ id, handle, dummy: useDummyEndpoint === true })),
             selectedBotId: selected?.id ?? null,

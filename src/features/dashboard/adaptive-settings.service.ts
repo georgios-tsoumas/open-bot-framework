@@ -94,10 +94,16 @@ export class AdaptiveSettingsService implements OnModuleInit, OnModuleDestroy {
             defaults,
             overrides: row?.overrides ?? {},
             effective: { ...defaults, ...row?.overrides },
-            fields: tuningFields,
+            fields: this.adaptive.operatorEnabled
+                ? Object.fromEntries(
+                      Object.entries(tuningFields).filter(([key]) =>
+                          ['fixedRate', 'minimumRate', 'initialRate', 'replyTimeoutMs', 'maxPending'].includes(key)
+                      )
+                  )
+                : tuningFields,
             history: row?.history ?? [],
             propagationMs: 6000,
-            editable: this.adaptive.strategy === 'equilibrium' && this.addressable(bot),
+            editable: this.adaptive.liveSettingsEnabled && this.addressable(bot),
             restartOnly: {
                 strategy: this.adaptive.strategy,
                 deploymentEndpointRate: Number(this.config.get('BOT_DISPATCH_RATE_PER_SECOND') ?? 0),
@@ -111,8 +117,8 @@ export class AdaptiveSettingsService implements OnModuleInit, OnModuleDestroy {
         if (acknowledged !== true) throw new BadRequestException('Acknowledge the advanced-settings warning');
         if (!Number.isSafeInteger(revision) || (revision as number) < 0)
             throw new BadRequestException('Invalid settings revision');
-        if (this.adaptive.strategy !== 'equilibrium')
-            throw new BadRequestException('Live tuning requires the equilibrium policy');
+        if (!this.adaptive.liveSettingsEnabled)
+            throw new BadRequestException('Live tuning requires the operator or equilibrium policy');
         let overrides: Partial<AdaptiveTuning>;
         try {
             overrides = validateTuning(values, tuningDefaults(this.config));

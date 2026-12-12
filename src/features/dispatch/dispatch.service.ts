@@ -336,7 +336,8 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
                 JSON.stringify(candidate),
                 this.retentionSeconds,
                 candidate.data.deadline!,
-                jobId
+                jobId,
+                this.adaptive.operatorEnabled && data.activity.type !== 'typing' ? this.adaptive.key(data) : ''
             )) as string | null;
             if (!raw) throw new ServiceUnavailableException('Bot queue at capacity');
             const record = JSON.parse(raw) as DispatchRecord;

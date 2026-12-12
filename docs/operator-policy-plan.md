@@ -2,12 +2,12 @@
 
 ## Release status
 
-Target version: **2.2.0**. The operator policy has passed the virtual-time
-comparison described in [the results](operator-policy-comparison.md). It is
-implemented separately in `load-tests/explorer/operator-policy.cjs`; it is not
-yet connected to the production dispatch workers. Publishing this plan does not
-enable the policy. Full-stack integration and validation are release gates for
-enabling it, not claims made by the simulator results.
+Target version: **2.2.0**. The operator policy passed the virtual-time comparison
+described in [the results](operator-policy-comparison.md), and is now integrated
+in `src/features/dispatch/operator-policy.ts` as the default adaptive strategy.
+The independent experimental reference remains in `load-tests/explorer`.
+See [runtime validation](operator-runtime-validation.md) for release evidence.
+`BOT_ADAPTIVE_ENABLED=true` enables it; disabling adaptation selects Fixed mode.
 
 ## Objective
 
@@ -160,3 +160,24 @@ record the exact commits and configuration, and watch both delivery outcomes and
 bot readiness during rollout. Roll back to the prior application image and its
 compatible controller state if those checks regress. A successful image build
 alone is not evidence that the controller works in the live stack.
+
+## Integrated state lifetime and rollback
+
+The runtime retains the tested dangerous boundary and successful-batch evidence
+in the existing per-connection Redis model. They survive worker restarts and live
+settings revisions; endpoint changes create a separate model. No automatic
+boundary expiry or scaling reset has been invented. Model retention remains the
+outer lifetime bound. Old allowances are not converted into healthy proof.
+
+The original model is saved once at `<model-key>:pre-operator` during upgrade,
+with the same retention. Rollback uses an explicit strategy across the entire
+fleet. Restoring a saved model is an operator action after stopping controller
+writers, not an automatic deletion of live evidence. Do not mix strategy settings
+across replicas. Fixed mode does not erase the operator's boundary.
+
+Production telemetry and state transitions use Redis server time. Distinct outcomes
+are counted atomically when their reply marker is finished, and a model CAS consumes
+those cumulative counters once across replicas. One shared decision per second
+prevents additional workers from multiplying the ramp. Idle catch-up is limited
+to one observation step. Unique receipt creation records demand; retries consume
+allowance without inflating that demand.

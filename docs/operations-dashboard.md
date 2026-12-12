@@ -43,7 +43,7 @@ Neither applies until saved. Concurrent edits return a conflict rather than
 overwriting another session. The API requires the existing admin JWT; bot and
 Direct Line tokens cannot read or write these settings.
 
-Live tuning is available for regular HTTP bot connections using the equilibrium
+Live tuning is available for regular HTTP bot connections using the operator or equilibrium
 controller. Dummy endpoints bypass it. Strategy, observation window and history
 retention are read-only deployment settings. Process roles, Kafka topology,
 worker resource limits, HTTP retry/Retry-After policy and transport timeouts stay
@@ -155,3 +155,13 @@ strategies retain their deployment-configured limiter. Switching back to Adaptiv
 preserves learned history. Pending adaptive observations retain their deadlines.
 The dashboard mode comes from current configuration even before any traffic, not
 from the environment default or an old chart sample.
+
+## Operator policy in 2.2.0
+
+The operator controller displays incoming demand, sending allowance, completed
+reply rate, successful-batch rate, dangerous boundary, current mode and decision
+reason. Advanced controls expose only the applicable admission fields: enabled,
+fixed rate, minimum rate, cold start, reply deadline and maximum pending replies.
+Earlier equilibrium-specific overrides remain readable for rollback but do not
+control operator transitions. The exact ramp, hold and emergency timings are
+listed in [the operator plan](operator-policy-plan.md).

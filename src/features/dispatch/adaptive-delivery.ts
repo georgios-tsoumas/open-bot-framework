@@ -7,6 +7,7 @@ import { ErrorBoundaryOptions, learnErrorBoundary } from './error-boundary-polic
 import { AdaptiveModel, initialModel, learnReplySurface, ReplyObservation, withMinimumRate } from './adaptive-policy';
 import { guardReplyPressure, ReplyPressureObservation } from './reply-pressure-policy';
 import { initialEquilibrium, learnEquilibrium, paceEquilibrium, upgradeEquilibrium } from './equilibrium-policy';
+import { initialOperator, operate, operatorEmergency } from './operator-policy';
 import { AdaptiveTuning, TuningEnvelope, tuningDefaults, validateTuning } from './adaptive-tuning';
 
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -27,7 +28,9 @@ export interface AdaptiveDispatch {
 export class AdaptiveDelivery {
     readonly enabled: boolean;
     readonly equilibriumEnabled: boolean;
-    readonly strategy: 'equilibrium' | 'errors' | 'latency';
+    readonly strategy: 'operator' | 'equilibrium' | 'errors' | 'latency';
+    readonly operatorEnabled: boolean;
+    readonly liveSettingsEnabled: boolean;
     readonly errorOptions: ErrorBoundaryOptions;
     readonly guardEnabled: boolean;
     readonly slowReplyGraceMs: number;
@@ -55,10 +58,13 @@ export class AdaptiveDelivery {
         prefix: string
     ) {
         this.enabled = String(config.get('BOT_ADAPTIVE_ENABLED') ?? 'false') === 'true';
-        const strategy = String(config.get('BOT_ADAPTIVE_STRATEGY') ?? 'equilibrium');
-        if (!['equilibrium', 'errors', 'latency'].includes(strategy)) throw new Error('Invalid BOT_ADAPTIVE_STRATEGY');
+        const strategy = String(config.get('BOT_ADAPTIVE_STRATEGY') ?? 'operator');
+        if (!['operator', 'equilibrium', 'errors', 'latency'].includes(strategy))
+            throw new Error('Invalid BOT_ADAPTIVE_STRATEGY');
         this.strategy = strategy as typeof this.strategy;
         this.equilibriumEnabled = strategy === 'equilibrium';
+        this.operatorEnabled = strategy === 'operator';
+        this.liveSettingsEnabled = this.operatorEnabled || this.equilibriumEnabled;
         this.errorOptions = {
             growthPercent: integer(config, 'BOT_ADAPTIVE_GROWTH_PERCENT', 25, 1, 100),
             boundaryGrowthPercent: integer(config, 'BOT_ADAPTIVE_BOUNDARY_GROWTH_PERCENT', 5, 1, 100),
@@ -70,11 +76,15 @@ export class AdaptiveDelivery {
         const guard = String(config.get('BOT_ADAPTIVE_GUARD_ENABLED') ?? 'true');
         if (guard !== 'true' && guard !== 'false') throw new Error('Invalid BOT_ADAPTIVE_GUARD_ENABLED');
         this.guardEnabled =
-            this.enabled && (this.equilibriumEnabled || (this.strategy === 'errors' && guard === 'true'));
+            this.enabled &&
+            (this.operatorEnabled || this.equilibriumEnabled || (this.strategy === 'errors' && guard === 'true'));
         this.slowReplyGraceMs = integer(config, 'BOT_ADAPTIVE_SLOW_REPLY_GRACE_MS', 15000, 1000, 300000);
         this.capacityTtlMs = integer(config, 'BOT_ADAPTIVE_CAPACITY_TTL_MS', 300000, 1000, 86400000);
         this.minimumRate = integer(config, 'BOT_ADAPTIVE_MIN_RATE', 10, 10, 100000);
-        this.initialRate = Math.max(this.minimumRate, integer(config, 'BOT_ADAPTIVE_INITIAL_RATE', 10, 1, 100000));
+        this.initialRate = Math.max(
+            this.minimumRate,
+            integer(config, 'BOT_ADAPTIVE_INITIAL_RATE', this.operatorEnabled ? 20 : 10, 1, 100000)
+        );
         this.windowMs = integer(config, 'BOT_ADAPTIVE_WINDOW_MS', 2000, 100, 60000);
         this.replyTimeoutMs = integer(config, 'BOT_ADAPTIVE_REPLY_TIMEOUT_MS', 30000, 100, 300000);
         this.maxPending = integer(config, 'BOT_ADAPTIVE_MAX_PENDING', 4096, 1, 100000);
@@ -125,6 +135,19 @@ export class AdaptiveDelivery {
         const model = withMinimumRate(previous, settings.values.minimumRate);
         model.tuning = settings.values;
         model.settingsRevision = settings.revision;
+        if (this.operatorEnabled) {
+            // Cold-start the new controller, preserving all old counters and learned cells.
+            // Never promote historical unverified allowance into successful-batch evidence.
+            model.operator ??= initialOperator(settings.values.initialRate);
+            model.operator.rate = Math.max(settings.values.minimumRate, model.operator.rate);
+            model.rate = model.operator.rate;
+            delete model.equilibrium;
+            delete model.guard;
+            delete model.recovery;
+            delete model.errorProbe;
+            return model;
+        }
+        delete model.operator;
         if (this.equilibriumEnabled) return upgradeEquilibrium(model);
         if (model.equilibrium) {
             // An explicit legacy strategy is also a whole-fleet policy switch.
@@ -135,11 +158,11 @@ export class AdaptiveDelivery {
     }
 
     async tuningFor(data: Pick<AdaptiveDispatch, 'botConnectionId' | 'endpoint'>): Promise<AdaptiveTuning> {
-        return this.equilibriumEnabled ? (await this.settings(this.key(data))).values : this.defaults;
+        return this.liveSettingsEnabled ? (await this.settings(this.key(data))).values : this.defaults;
     }
 
     async enabledFor(data: Pick<AdaptiveDispatch, 'botConnectionId' | 'endpoint'>): Promise<boolean> {
-        return this.equilibriumEnabled ? (await this.settings(this.key(data))).values.enabled : this.enabled;
+        return this.liveSettingsEnabled ? (await this.settings(this.key(data))).values.enabled : this.enabled;
     }
 
     private async upgradeBeforeAdmission(base: string, settings: { revision: number; values: AdaptiveTuning }) {
@@ -170,10 +193,10 @@ export class AdaptiveDelivery {
         if (data.activity.type === 'typing') return 0;
         const base = this.key(data);
         const settings = await this.settings(base);
-        const tuning = this.equilibriumEnabled ? settings.values : this.defaults;
+        const tuning = this.liveSettingsEnabled ? settings.values : this.defaults;
         if (!tuning.enabled) {
             if (data.activity.id) await this.fail(data, true);
-            if (!this.equilibriumEnabled) return 0;
+            if (!this.liveSettingsEnabled) return 0;
             // Fixed mode is a shared per-connection token bucket, never an uncapped bypass.
             // Existing endpoint cooldowns and optional deployment caps are applied by the worker.
             return Number(
@@ -197,6 +220,7 @@ export class AdaptiveDelivery {
                     ...initialModel(tuning.initialRate, tuning.minimumRate),
                     tuning,
                     settingsRevision: settings.revision,
+                    ...(this.operatorEnabled ? { operator: initialOperator(tuning.initialRate) } : {}),
                     ...(this.equilibriumEnabled ? { equilibrium: initialEquilibrium(tuning.initialRate) } : {})
                 }),
                 base,
@@ -210,7 +234,7 @@ export class AdaptiveDelivery {
                 this.errorOptions.settlingWindows,
                 deadline,
                 2000, // Poll sleep is capped at 250 ms; a disappeared worker cannot strand the head.
-                String(this.guardEnabled || this.equilibriumEnabled)
+                String(this.guardEnabled || this.liveSettingsEnabled)
             )
         );
     }
@@ -225,14 +249,14 @@ export class AdaptiveDelivery {
         );
     }
 
-    async fail(data: AdaptiveDispatch, skipped = false) {
+    async fail(data: AdaptiveDispatch, skipped = false, transport = false) {
         if (data.activity.type === 'typing') return;
         await RedisCommands.finishReply.execute(
             this.redis,
             this.request(data),
             `${this.key(data)}:admission`,
             `${this.key(data)}:admission-leases`,
-            skipped ? 'skipped' : 'failed'
+            skipped ? 'skipped' : this.operatorEnabled ? (transport ? 'transport' : 'application') : 'failed'
         );
     }
 
@@ -258,7 +282,8 @@ export class AdaptiveDelivery {
             this.registryOffset += bases.length;
             for (const base of bases) {
                 const settings = await this.settings(base);
-                if (this.guardEnabled || this.equilibriumEnabled) await this.guardPressure(base, settings);
+                if (!this.operatorEnabled && (this.guardEnabled || this.equilibriumEnabled))
+                    await this.guardPressure(base, settings);
                 for (let iteration = 0; iteration < 4; iteration++) {
                     const result = await RedisCommands.readCohort.execute(
                         this.redis,
@@ -267,7 +292,7 @@ export class AdaptiveDelivery {
                         `${base}:cohorts`,
                         `${base}:budget`,
                         this.windowMs,
-                        String(this.guardEnabled || this.equilibriumEnabled),
+                        String(this.guardEnabled || this.liveSettingsEnabled),
                         this.retentionMs
                     );
                     if (!result.length) break;
@@ -289,15 +314,17 @@ export class AdaptiveDelivery {
                         ...(JSON.parse(result[2]) as ReplyObservation),
                         observedWindow: Number(result[3])
                     };
-                    const next = model.equilibrium
-                        ? learnEquilibrium(model, observation)
-                        : this.strategy === 'errors'
-                          ? learnErrorBoundary(
-                                this.guardEnabled ? model : { ...model, guard: undefined, recovery: undefined },
-                                observation,
-                                this.errorOptions
-                            )
-                          : learnReplySurface(model, observation);
+                    const next = model.operator
+                        ? this.learnOperatorCohort(model, observation)
+                        : model.equilibrium
+                          ? learnEquilibrium(model, observation)
+                          : this.strategy === 'errors'
+                            ? learnErrorBoundary(
+                                  this.guardEnabled ? model : { ...model, guard: undefined, recovery: undefined },
+                                  observation,
+                                  this.errorOptions
+                              )
+                            : learnReplySurface(model, observation);
                     const won = await RedisCommands.commitCohort.execute(
                         this.redis,
                         `${base}:model`,
@@ -310,10 +337,82 @@ export class AdaptiveDelivery {
                     );
                     if (won) this.summaries.set(base.slice(-16), next);
                 }
+                if (this.operatorEnabled) await this.tickOperator(base, settings);
             }
             while (this.summaries.size > 256) this.summaries.delete([...this.summaries.keys()][0]);
         } finally {
             this.ticking = false;
+        }
+    }
+    private learnOperatorCohort(model: AdaptiveModel, o: ReplyObservation): AdaptiveModel {
+        const next = { ...model, operator: { ...model.operator! } };
+        next.successes += o.ok;
+        next.failures += o.failed;
+        next.skipped += o.skipped;
+        next.updates++;
+        next.lastWindow = o.window;
+        if (o.ok) next.previousReplyMs = o.latencySum / o.ok;
+        if (o.sent > 0 && o.ok === o.sent && !o.failed && !o.skipped) {
+            const rate = Math.min(o.allowanceSum / o.sent, (o.sent * 1000) / o.windowMs);
+            next.operator.knownSafeRate = Math.max(next.operator.knownSafeRate, rate);
+        }
+        return next;
+    }
+    private async tickOperator(base: string, settings: { revision: number; values: AdaptiveTuning }) {
+        for (let attempt = 0; attempt < 4; attempt++) {
+            const result = await RedisCommands.readOperator.execute(this.redis, `${base}:model`, base);
+            if (result.length !== 2) return;
+            const model = this.model(result[0], settings);
+            const o = JSON.parse(result[1]) as {
+                now: number;
+                demand: number;
+                waiting: number;
+                http: number;
+                missing: number;
+                latestReplyStarted: number;
+            };
+            const prior = model.operator!;
+            if (prior.lastTickAt !== null && o.now - prior.lastTickAt < 1000) return;
+            // No catch-up leap after an idle process or restart. One measured second per decision.
+            const previous = {
+                ...prior,
+                lastTickAt: prior.lastTickAt === null ? o.now : Math.max(prior.lastTickAt, o.now - 1000)
+            };
+            const next = model.tuning!.enabled
+                ? operate(
+                      previous,
+                      {
+                          now: o.now,
+                          demand: o.demand,
+                          waiting: o.waiting,
+                          httpErrors: Math.max(0, o.http - (prior.seenHttp ?? 0)),
+                          missingTimeouts: Math.max(0, o.missing - (prior.seenMissing ?? 0)),
+                          confirmedSafeRate: prior.knownSafeRate,
+                          postCutReplies: o.latestReplyStarted > (prior.emergencyCutAt ?? o.now) ? 1 : 0
+                      },
+                      operatorEmergency,
+                      model.minimumRate
+                  )
+                : { ...previous, lastTickAt: o.now };
+            next.seenHttp = o.http;
+            next.seenMissing = o.missing;
+            next.demand = o.demand;
+            next.waiting = o.waiting;
+            model.operator = next;
+            model.rate = next.rate;
+            model.reason = next.reason;
+            if (
+                await RedisCommands.commitModel.execute(
+                    this.redis,
+                    `${base}:model`,
+                    result[0],
+                    JSON.stringify(model),
+                    this.retentionMs
+                )
+            ) {
+                this.summaries.set(base.slice(-16), model);
+                return;
+            }
         }
     }
     private async guardPressure(base: string, settings: { revision: number; values: AdaptiveTuning }) {
@@ -349,10 +448,11 @@ export class AdaptiveDelivery {
         return [...this.summaries].slice(-16).map(([connection, m]) => ({
             connection,
             equilibrium: m.equilibrium,
+            operator: m.operator,
             settingsRevision: m.settingsRevision ?? 0,
             strategy: this.strategy,
-            adaptiveEnabled: this.equilibriumEnabled ? (m.tuning?.enabled ?? this.enabled) : this.enabled,
-            guardEnabled: this.equilibriumEnabled ? (m.tuning?.enabled ?? this.enabled) : this.guardEnabled,
+            adaptiveEnabled: this.liveSettingsEnabled ? (m.tuning?.enabled ?? this.enabled) : this.enabled,
+            guardEnabled: this.liveSettingsEnabled ? (m.tuning?.enabled ?? this.enabled) : this.guardEnabled,
             replyPressure: m.guard,
             recovery: m.recovery,
             cooldownUntil: m.errorProbe?.cooldownUntil,
@@ -370,6 +470,7 @@ export class AdaptiveDelivery {
             cells: Object.keys(m.cells).length,
             reason: m.reason,
             lastHealthyRate:
+                m.operator?.knownSafeRate ??
                 m.equilibrium?.healthyRate ??
                 (this.strategy === 'errors' ? m.errorProbe?.healthyRate : m.probe?.healthyRate),
             lastHealthyReplyMs: this.strategy === 'errors' ? m.errorProbe?.healthyReplyMs : m.probe?.healthyReplyMs

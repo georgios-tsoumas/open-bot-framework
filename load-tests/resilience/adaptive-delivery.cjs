@@ -14,6 +14,7 @@ const { SilentOverload, profileFromEnv } = require('./silent-overload.cjs');
 const { ReplicaFleet } = require('./replica-fleet.cjs');
 const { botBehavior } = require('./fresh-demand-profile.cjs');
 const { runFreshDemand } = require('./fresh-demand-client.cjs');
+const { behavior: operatorBehavior } = require('../explorer/operator-workload.cjs');
 const { TailOverload } = require('./tail-overload.cjs');
 const { fiveMinutePhases, rollercoasterPhases, validateSchedule, phaseAt } = require('./load-schedule.cjs');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -93,20 +94,23 @@ async function scenario(name, options, output) {
             received++;
             active++;
             peak = Math.max(peak, active);
-            const fresh = options.freshDemand ? botBehavior(a.channelData.emulation, age, options.recoveryPhase) : null;
-            if (fresh?.fault === '502') {
+            const fresh = options.operatorWorkload
+                ? operatorBehavior(options.operatorWorkload, { id: a.channelData.emulation.trace }, now - start, arrivals.length, 101)
+                : options.freshDemand ? botBehavior(a.channelData.emulation, age, options.recoveryPhase) : null;
+            if (['502', 'reset', '500'].includes(fresh?.fault)) {
                 rejected++;
                 active--;
                 events.push({
                     event: 'injected-http-failure',
                     at: now,
                     id: a.id,
-                    fault: '502',
+                    fault: fresh.fault,
                     flow: fresh.flow,
                     trace: a.channelData.emulation.trace,
                     probability: fresh.probability
                 });
-                res.writeHead(502).end('{}');
+                if (fresh.fault === 'reset') req.socket.destroy();
+                else res.writeHead(Number(fresh.fault)).end('{}');
                 return;
             }
             if (fleet) {
@@ -320,7 +324,7 @@ async function scenario(name, options, output) {
             JWT_EXPIRATION_SECONDS: '3600',
             BOT_ADAPTIVE_ENABLED: options.adaptive ? 'true' : 'false',
             DISPATCH_ELASTIC_ENABLED: options.adaptive && !options.workers ? 'true' : 'false',
-            ...(options.equilibrium || options.defaultAdaptive ? {} : { BOT_ADAPTIVE_STRATEGY: process.env.TEST_ADAPTIVE_STRATEGY || 'errors' }),
+            ...(options.operator ? { BOT_ADAPTIVE_STRATEGY: 'operator' } : options.equilibrium ? { BOT_ADAPTIVE_STRATEGY: 'equilibrium' } : options.defaultAdaptive ? {} : { BOT_ADAPTIVE_STRATEGY: process.env.TEST_ADAPTIVE_STRATEGY || 'errors' }),
             BOT_ADAPTIVE_GUARD_ENABLED: process.env.TEST_ADAPTIVE_GUARD_ENABLED || 'true',
             BOT_ADAPTIVE_INITIAL_RATE: String(options.initialRate || 8),
             BOT_ADAPTIVE_WINDOW_MS: String(options.windowMs || 1000),
@@ -467,8 +471,8 @@ async function scenario(name, options, output) {
                             dropped,
                             rejected,
                             rate: models[0]?.rate,
-                            healthyAverage: models[0]?.equilibrium?.healthyRate,
-                            mode: models[0]?.equilibrium?.mode,
+                            healthyAverage: models[0]?.operator?.knownSafeRate ?? models[0]?.equilibrium?.healthyRate,
+                            mode: models[0]?.operator?.mode ?? models[0]?.equilibrium?.mode,
                             reason: models[0]?.reason
                         })
                     );
@@ -749,7 +753,8 @@ async function scenario(name, options, output) {
         }
         assert.equal(callbackErrors, 0);
         assert.equal(prematureAcks, 0);
-        console.log(JSON.stringify(result));
+        const { arrivalPlan: _arrivalPlan, ...logResult } = result;
+        console.log(JSON.stringify(logResult));
         return result;
     } finally {
         finished = true;

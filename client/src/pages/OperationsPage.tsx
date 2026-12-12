@@ -250,6 +250,9 @@ export function OperationsPage() {
                     unit="messages / second"
                     series={[
                         { key: 'allowance', label: 'Allowed', color: blue, dashed: true },
+                        ...(conn?.controller === 'operator'
+                            ? [{ key: 'demand', label: 'Incoming', color: '#a78bfa' }]
+                            : []),
                         { key: 'sent', label: 'Sent', color: amber },
                         { key: 'completed', label: 'Replied', color: teal }
                     ]}
@@ -279,49 +282,65 @@ export function OperationsPage() {
                             ? 'Automatic probes and rate adaptation are disabled. Learning history is retained for returning to Adaptive mode.'
                             : controllerStale
                               ? 'Waiting for a fresh controller observation.'
-                              : conn?.drainRequired
-                                ? 'Holding upward probes until excess pending work clears.'
-                                : conn?.growthAllowed
-                                  ? 'Fresh evidence permits a throughput probe.'
-                                  : 'Collecting evidence before allowing more traffic.'}
+                              : conn?.controller === 'operator'
+                                ? 'Demand drives additive probes. Transport errors hold or reduce the rate; missing replies trigger emergency cuts.'
+                                : conn?.drainRequired
+                                  ? 'Holding upward probes until excess pending work clears.'
+                                  : conn?.growthAllowed
+                                    ? 'Fresh evidence permits a throughput probe.'
+                                    : 'Collecting evidence before allowing more traffic.'}
                     </p>
                     {data?.deliveryMode !== 'fixed' && (
                         <dl className="mt-5 space-y-3 text-xs">
                             <div className="flex justify-between">
                                 <dt className="text-content-muted">
-                                    {conn?.controller === 'equilibrium'
-                                        ? 'Learned healthy average'
-                                        : `Verified capacity ${healthyProof ? '' : '(expired / absent)'}`}
+                                    {conn?.controller === 'operator'
+                                        ? 'Successful-batch rate'
+                                        : conn?.controller === 'equilibrium'
+                                          ? 'Learned healthy average'
+                                          : `Verified capacity ${healthyProof ? '' : '(expired / absent)'}`}
                                 </dt>
                                 <dd className="font-mono">
                                     {metric(
-                                        conn?.controller === 'equilibrium' ? conn?.healthyAverage : conn?.verifiedRate
+                                        ['operator', 'equilibrium'].includes(String(conn?.controller))
+                                            ? conn?.healthyAverage
+                                            : conn?.verifiedRate
                                     )}{' '}
                                     /s
                                 </dd>
                             </div>
                             <div className="flex justify-between">
                                 <dt className="text-content-muted">
-                                    {conn?.controller === 'equilibrium'
-                                        ? 'Learned reply baseline (ms)'
-                                        : 'Consecutive pressure warnings'}
+                                    {conn?.controller === 'operator'
+                                        ? 'Incoming demand (msg/s)'
+                                        : conn?.controller === 'equilibrium'
+                                          ? 'Learned reply baseline (ms)'
+                                          : 'Consecutive pressure warnings'}
                                 </dt>
                                 <dd className="font-mono">
                                     {metric(
-                                        conn?.controller === 'equilibrium'
-                                            ? conn?.learnedReplyMs
-                                            : conn?.warningWindows,
+                                        conn?.controller === 'operator'
+                                            ? conn?.demand
+                                            : conn?.controller === 'equilibrium'
+                                              ? conn?.learnedReplyMs
+                                              : conn?.warningWindows,
                                         0
                                     )}
                                 </dd>
                             </div>
                             <div className="flex justify-between">
                                 <dt className="text-content-muted">
-                                    {conn?.controller === 'equilibrium'
-                                        ? 'Recovery confirmations'
-                                        : 'Drain confirmations'}
+                                    {conn?.controller === 'operator'
+                                        ? 'Dangerous boundary (msg/s)'
+                                        : conn?.controller === 'equilibrium'
+                                          ? 'Recovery confirmations'
+                                          : 'Drain confirmations'}
                                 </dt>
-                                <dd className="font-mono">{metric(conn?.drainWindows, 0)} / 2</dd>
+                                <dd className="font-mono">
+                                    {conn?.controller === 'operator'
+                                        ? metric(conn?.redZone)
+                                        : `${metric(conn?.drainWindows, 0)} / 2`}
+                                </dd>
                             </div>
                             <div className="flex justify-between">
                                 <dt className="text-content-muted">Growth hold remaining</dt>
@@ -356,16 +375,22 @@ export function OperationsPage() {
                     {...chart}
                     title="Backpressure & slow replies"
                     description={
-                        conn?.controller === 'equilibrium'
-                            ? 'Queued demand sizes recovery steps; fresh completed replies are required before increasing again.'
-                            : 'Expected slow work comes from the learned healthy profile. Excess work can hold growth or trigger a retreat.'
+                        conn?.controller === 'operator'
+                            ? 'Queued requests wait behind the shared sending allowance. Slow replies alone do not reduce it.'
+                            : conn?.controller === 'equilibrium'
+                              ? 'Queued demand sizes recovery steps; fresh completed replies are required before increasing again.'
+                              : 'Expected slow work comes from the learned healthy profile. Excess work can hold growth or trigger a retreat.'
                     }
                     data={history}
                     unit="requests"
                     series={[
                         { key: 'expectedSlow', label: 'Expected slow', color: teal, dashed: true },
                         { key: 'observedSlow', label: 'Observed slow', color: amber },
-                        { key: 'waiting', label: 'Admission queue', color: blue }
+                        {
+                            key: 'waiting',
+                            label: conn?.controller === 'operator' ? 'Dispatch queue' : 'Admission queue',
+                            color: blue
+                        }
                     ]}
                 />
                 <MetricChart

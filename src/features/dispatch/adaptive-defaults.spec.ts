@@ -8,10 +8,10 @@ const controller = (values: Record<string, unknown> = {}) =>
 it('enables guarded recovery with only BOT_ADAPTIVE_ENABLED', () => {
     const adaptive = controller({ BOT_ADAPTIVE_ENABLED: 'true' });
     expect(adaptive.enabled).toBe(true);
-    expect(adaptive.strategy).toBe('equilibrium');
-    expect(adaptive.equilibriumEnabled).toBe(true);
+    expect(adaptive.strategy).toBe('operator');
+    expect(adaptive.operatorEnabled).toBe(true);
     expect(adaptive.guardEnabled).toBe(true);
-    expect(adaptive.initialRate).toBe(10);
+    expect(adaptive.initialRate).toBe(20);
     expect(adaptive.minimumRate).toBe(10);
     expect(adaptive.windowMs).toBe(2000);
     expect(adaptive.slowReplyGraceMs).toBe(15000);
@@ -27,7 +27,7 @@ it('keeps adaptive delivery and its guard inactive without the opt-in flag', () 
 
 it('does not require or obey the obsolete experimental flag', () => {
     expect(
-        controller({ BOT_ADAPTIVE_ENABLED: 'true', BOT_ADAPTIVE_EQUILIBRIUM_EXPERIMENT: 'false' }).equilibriumEnabled
+        controller({ BOT_ADAPTIVE_ENABLED: 'true', BOT_ADAPTIVE_EQUILIBRIUM_EXPERIMENT: 'false' }).operatorEnabled
     ).toBe(true);
 });
 

@@ -24,7 +24,7 @@ describe('advanced tuning validation', () => {
             { enabled: 'true' },
             { arbitrary: 1 },
             { minimumRate: 9 },
-            { minimumRate: 20 },
+            { minimumRate: defaults.initialRate + 1 },
             { discoveryMinimumPercent: 50 },
             { recoveryMinimumPercent: 90 },
             { recentHalfLifeMs: 300000 }

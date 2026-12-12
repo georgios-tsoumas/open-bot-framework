@@ -81,6 +81,11 @@ export class RedisCommands {
         ],
         string[]
     >('readPressure', 3, adaptive.readPressure);
+    static readonly readOperator = new RedisScript<[modelKey: string, base: string], string[]>(
+        'readOperator',
+        1,
+        adaptive.readOperator
+    );
     static readonly commitModel = new RedisScript<
         [modelKey: string, previousModel: string, nextModel: string, retentionMs: number],
         number
@@ -146,7 +151,8 @@ export class RedisCommands {
             record: string,
             retentionSeconds: number,
             deadline: number,
-            jobId: string
+            jobId: string,
+            adaptiveBase: string
         ],
         string | null
     >('enqueueReceipt', 2, admission.enqueueReceipt);

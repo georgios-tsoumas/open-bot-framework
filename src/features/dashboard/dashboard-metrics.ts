@@ -82,17 +82,22 @@ export function connectionSample(
         }
     }
     const seconds = (3 * windowMs) / 1000;
+    const operator = model.operator;
     const e = model.equilibrium;
     const g = e ? undefined : model.guard;
     const r = e ? undefined : model.recovery;
     return {
         at: now,
-        controllerAt: (g?.lastWindow ?? model.lastWindow) >= 0 ? (g?.lastWindow ?? model.lastWindow) * windowMs : null,
+        controllerAt:
+            operator?.lastTickAt ??
+            ((g?.lastWindow ?? model.lastWindow) >= 0 ? (g?.lastWindow ?? model.lastWindow) * windowMs : null),
         allowance: model.rate,
         adaptiveEnabled: model.tuning?.enabled ?? true,
         settingsRevision: model.settingsRevision ?? 0,
-        controller: e ? 'equilibrium' : 'legacy',
-        healthyAverage: e?.healthyRate ?? null,
+        controller: operator ? 'operator' : e ? 'equilibrium' : 'legacy',
+        demand: operator?.demand ?? null,
+        redZone: operator?.redZone ?? null,
+        healthyAverage: operator?.knownSafeRate ?? e?.healthyRate ?? null,
         learnedReplyMs: e?.baselineMs ?? null,
         recentReplyMs: e?.recentMs ?? null,
         sent: measured ? (totals.sent || 0) / seconds : null,
@@ -109,7 +114,7 @@ export function connectionSample(
                 ? (100 * (totals.failed || 0)) / (ok + (totals.failed || 0))
                 : null,
         pending,
-        waiting,
+        waiting: operator?.waiting ?? waiting,
         expectedSlow: r?.backlogExpectedSlow ?? null,
         observedSlow: r?.backlogObservedSlow ?? null,
         excessSlow: r?.backlogExcess ?? null,
@@ -117,22 +122,28 @@ export function connectionSample(
         freshObservedSlow: r?.observedSlowPending ?? null,
         drainRequired: r?.drainRequired ?? false,
         drainWindows: e?.outageHealthyWindows ?? r?.drainHealthyWindows ?? 0,
-        growthAllowed: e
-            ? e.mode !== 'outage' &&
-              now >= e.holdUntil &&
-              !!e.healthySince &&
-              e.lastSampleWindow > (e.lastGrowthWindow ?? -1)
-            : (g?.growthAllowed ?? false),
+        growthAllowed: operator
+            ? ['ramp', 'probe', 'recover'].includes(operator.mode)
+            : e
+              ? e.mode !== 'outage' &&
+                now >= e.holdUntil &&
+                !!e.healthySince &&
+                e.lastSampleWindow > (e.lastGrowthWindow ?? -1)
+              : (g?.growthAllowed ?? false),
         warningWindows: g?.warningWindows ?? 0,
-        holdUntil: e?.holdUntil ?? g?.holdUntil ?? 0,
-        verifiedRate: r?.verifiedRate ?? null,
+        holdUntil: operator?.nextAt ?? e?.holdUntil ?? g?.holdUntil ?? 0,
+        verifiedRate: operator?.knownSafeRate ?? r?.verifiedRate ?? null,
         verifiedAt: r?.verifiedAt ?? null,
         proofTtlMs: r?.capacityTtlMs ?? null,
         probeBudget: r?.probeBudget ?? null,
         probeExposure: r?.probeExposure ?? null,
         feedbackHorizonMs: r?.feedbackHorizonMs ?? null,
-        mode: e?.mode ?? r?.mode ?? 'learning',
+        mode: operator?.mode ?? e?.mode ?? r?.mode ?? 'learning',
         reason: model.reason,
-        reductions: e ? null : (g?.retreats || 0) + (model.errorProbe?.retreats || 0)
+        reductions: operator
+            ? operator.emergencyEntries
+            : e
+              ? null
+              : (g?.retreats || 0) + (model.errorProbe?.retreats || 0)
     };
 }

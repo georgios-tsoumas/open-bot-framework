@@ -4,6 +4,18 @@ const clock = `local t=redis.call('TIME'); local now=tonumber(t[1])*1000+math.fl
 // All terminal outcomes update the cohort once, including missing actual replies.
 const finish = `${adaptiveDecision}
 local function finish(marker,key,outcome,latency)
+  local signalOutcome=outcome
+  if outcome=='transport' or outcome=='application' then outcome='failed' end
+  if marker.operator then
+    local signals=marker.base..':operator-signals'
+    if signalOutcome=='transport' then redis.call('HINCRBY',signals,'http',1)
+    elseif signalOutcome=='failed' then redis.call('HINCRBY',signals,'missing',1)
+    elseif outcome=='ok' then
+      local latest=tonumber(redis.call('HGET',signals,'latestReplyStarted') or '0')
+      if marker.started>latest then redis.call('HSET',signals,'latestReplyStarted',marker.started) end
+    end
+    redis.call('PEXPIRE',signals,marker.ttl)
+  end
   local raw=redis.call('GET',marker.cohort)
   if raw then
     local c=cjson.decode(raw); c.done=c.done+1
@@ -36,7 +48,7 @@ local function finish(marker,key,outcome,latency)
     if rawModel then
       local model=cjson.decode(rawModel)
       local p=model.errorProbe or {generation=0,lastLossGeneration=-1,changedWindow=-1,healthyWindows=0,messages=0,settling=0,retreats=0}
-      if not model.equilibrium and marker.generation > p.lastLossGeneration then
+      if not model.equilibrium and not model.operator and marker.generation > p.lastLossGeneration then
         local target=math.max(model.minimumRate or 10,math.min(model.rate,marker.allowance*(1-marker.lossBackoff/100)))
         if target <= model.rate then
           local t=redis.call('TIME'); local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000)
@@ -130,7 +142,7 @@ export const reserveAdaptive = `${clock}${finish}
           if head and (not headLease or headLease<=now) then
             redis.call('ZREM',admission,head); redis.call('ZREM',leases,head); return 1
           end
-          if not model.equilibrium and model.errorProbe and model.errorProbe.cooldownUntil and now<model.errorProbe.cooldownUntil then
+          if not model.equilibrium and not model.operator and model.errorProbe and model.errorProbe.cooldownUntil and now<model.errorProbe.cooldownUntil then
             return math.max(1,math.ceil(model.errorProbe.cooldownUntil-now))
           end
           if redis.call('ZCARD',ARGV[2]..':pending') >= tonumber(ARGV[7]) then return outage and -1 or 100 end
@@ -174,6 +186,8 @@ export const reserveAdaptive = `${clock}${finish}
             end
           end
           local marker={base=ARGV[2],activity=ARGV[6],started=now,deadline=now+tonumber(ARGV[4]),baseline=baseline,cohort=cohort,correlation=KEYS[4],ttl=tonumber(ARGV[5]),ambiguous=ambiguous,retried=ARGV[8]=='true',window=epoch,allowance=model.rate,generation=model.errorProbe and model.errorProbe.generation or 0,windowMs=tonumber(ARGV[3]),settlingWindows=tonumber(ARGV[10])}
+          marker.operator=model.operator~=nil
+          if marker.operator then redis.call('ZREM',ARGV[2]..':operator-queued',ARGV[6]) end
           marker.guard=ARGV[13]=='true'
           if marker.guard then
             marker.generationKey=ARGV[2]..':generation:'..marker.generation
@@ -310,5 +324,18 @@ export const readPressure = `${clock}
           return {raw,cjson.encode(o)}`;
 
 export const commitModel = `${adaptiveDecision}if redis.call('GET',KEYS[1])~=ARGV[1] then return 0 end
+             local okBefore,before=pcall(cjson.decode,ARGV[1]); local okAfter,after=pcall(cjson.decode,ARGV[2])
+             if okBefore and okAfter and type(before)=='table' and type(after)=='table' and after.operator and not before.operator then redis.call('SET',KEYS[1]..':pre-operator',ARGV[1],'PX',ARGV[3],'NX') end
              recordDecision(KEYS[1],ARGV[1],ARGV[2])
              redis.call('SET',KEYS[1],ARGV[2],'PX',ARGV[3]); return 1`;
+
+/** Read counters and Redis time atomically. The model CAS consumes counters once. */
+export const readOperator = `${clock}
+local raw=redis.call('GET',KEYS[1]); if not raw then return {} end
+local base=ARGV[1]
+redis.call('ZREMRANGEBYSCORE',base..':operator-demand','-inf',now-1000)
+redis.call('ZREMRANGEBYSCORE',base..':operator-queued','-inf',now)
+local v=redis.call('HMGET',base..':operator-signals','http','missing','latestReplyStarted')
+return {raw,cjson.encode({now=now,demand=redis.call('ZCARD',base..':operator-demand'),
+waiting=redis.call('ZCARD',base..':operator-queued'),http=tonumber(v[1]) or 0,
+missing=tonumber(v[2]) or 0,latestReplyStarted=tonumber(v[3]) or 0})}`;

@@ -1,3 +1,4 @@
+import { initialOperator } from '../dispatch/operator-policy';
 import { connectionSample, fleetSample, podSample, PodSample } from './dashboard-metrics';
 import { initialModel } from '../dispatch/adaptive-policy';
 import { initialEquilibrium } from '../dispatch/equilibrium-policy';
@@ -128,4 +129,13 @@ describe('operations metric semantics', () => {
         expect(point.controllerAt).toBe(24000);
         expect(point.meanMs).toBeNull();
     });
+});
+
+it('shows full operator queued demand rather than only workers currently polling admission', () => {
+    const model = {
+        ...initialModel(36),
+        operator: { ...initialOperator(36), waiting: 1200, demand: 30, knownSafeRate: 36 }
+    };
+    const point = connectionSample(model, [], 300, 24, 2000, true, Date.now());
+    expect(point).toMatchObject({ controller: 'operator', waiting: 1200, demand: 30, healthyAverage: 36 });
 });

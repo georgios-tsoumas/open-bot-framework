@@ -64,7 +64,7 @@ async function runFreshDemand({ start, api, openClient, options, events }) {
             client?.ws.terminate();
         }
     }
-    for (const item of arrivalPlan(options.recoveryPhase)) {
+    for (const item of options.arrivalPlan || arrivalPlan(options.recoveryPhase)) {
         while (Date.now() < start + item.seconds * 1000)
             await sleep(Math.min(250, start + item.seconds * 1000 - Date.now()));
         // Abort visibly if the generator itself cannot sustain the workload.

@@ -362,7 +362,10 @@ export const tuningDefaults = (config?: ConfigService): AdaptiveTuning =>
         minimumRate: Number(config?.get('BOT_ADAPTIVE_MIN_RATE') ?? 10),
         initialRate: Math.max(
             Number(config?.get('BOT_ADAPTIVE_MIN_RATE') ?? 10),
-            Number(config?.get('BOT_ADAPTIVE_INITIAL_RATE') ?? 10)
+            Number(
+                config?.get('BOT_ADAPTIVE_INITIAL_RATE') ??
+                    ((config?.get('BOT_ADAPTIVE_STRATEGY') ?? 'operator') === 'operator' ? 20 : 10)
+            )
         ),
         replyTimeoutMs: Number(config?.get('BOT_ADAPTIVE_REPLY_TIMEOUT_MS') ?? 30000),
         maxPending: Number(config?.get('BOT_ADAPTIVE_MAX_PENDING') ?? 4096)

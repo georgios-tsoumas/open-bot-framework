@@ -1,6 +1,6 @@
 # Legacy per-connection learning and elastic workers
 
-The current default is `BOT_ADAPTIVE_STRATEGY=equilibrium`, enabled by `BOT_ADAPTIVE_ENABLED=true` alone. See [the default policy and upgrade procedure](equilibrium-delivery.md). The descriptions and tuning parameters below document the explicit legacy `errors` / `latency` strategies and earlier measurements; they are not the current default.
+The current default is `BOT_ADAPTIVE_STRATEGY=operator`, enabled by `BOT_ADAPTIVE_ENABLED=true` alone. See [the operator policy and rollout procedure](operator-policy-plan.md). The descriptions and tuning parameters below document the explicit legacy `errors` / `latency` strategies and earlier measurements; they are not the current default.
 
 This opt-in experiment implements a two-input learned response surface: actual bot-reply delay and failed-delivery fraction determine an aggregate sending rate for each OBF bot connection. It does not change the bot or the Direct Line acknowledgement contract. `BOT_ADAPTIVE_ENABLED=false` and `DISPATCH_ELASTIC_ENABLED=false` preserve existing dispatch behaviour.
 

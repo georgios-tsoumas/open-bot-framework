@@ -1,3 +1,4 @@
+import { isOperatorTransportFailure } from './operator-signals';
 import { RedisCommands } from '../redis/redis-commands';
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { Consumer, EachBatchPayload } from 'kafkajs';
@@ -168,7 +169,7 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                 if (state.entries[0]?.done) this.commitCompleted(partition, state);
         }, 1000);
         this.commitRetry.unref();
-        if (this.elastic || this.dispatch.adaptive.enabled || this.dispatch.adaptive.equilibriumEnabled) {
+        if (this.elastic || this.dispatch.adaptive.enabled || this.dispatch.adaptive.liveSettingsEnabled) {
             this.loop.enable();
             this.controlTimer = setInterval(() => this.controlWorkers(), 1000);
             this.controlTimer.unref();
@@ -459,6 +460,7 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                 let status: number | undefined;
                 let retryAfter: unknown;
                 let queueBudgetTimeout = false;
+                let transportFailure = false;
                 const httpTimeout = Math.max(1, Math.min(timeout, deadline - Date.now()));
                 this.accountHttp();
                 this.activeBotRequests++;
@@ -478,6 +480,11 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                             httpTimeout,
                             positiveInteger(this.dispatch.config, 'BOT_HTTP_TIMEOUT_MS', 5000)
                         );
+                    transportFailure = isOperatorTransportFailure(
+                        error,
+                        httpTimeout,
+                        positiveInteger(this.dispatch.config, 'BOT_HTTP_TIMEOUT_MS', 5000)
+                    );
                     retryable = this.retry.retryable(error);
                     if (axios.isAxiosError(error)) {
                         status = error.response?.status;
@@ -522,7 +529,8 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                         await sleep(Math.min(200, deadline - Date.now()));
                     }
                 }
-                if (outcome !== 'acknowledged') await this.dispatch.adaptive.fail(data, queueBudgetTimeout);
+                if (outcome !== 'acknowledged')
+                    await this.dispatch.adaptive.fail(data, queueBudgetTimeout, transportFailure);
                 if (await this.limiter.feedback(data.endpoint, status, retryAfter)) this.overloadResponses++;
                 if (!retry) {
                     if (outcome === 'acknowledged') await this.echo(record);
