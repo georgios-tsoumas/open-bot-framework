@@ -91,6 +91,9 @@ export class AdaptiveDelivery {
         this.retentionMs = integer(config, 'BOT_ADAPTIVE_RETENTION_SECONDS', 86400, 600, 2592000) * 1000;
         this.root = `${prefix}:adaptive:v1`;
         this.defaults = tuningDefaults(config);
+        const protection = this.defaults.emergencyProtectionMs;
+        if (!Number.isSafeInteger(protection) || protection < 1000 || protection > 86400000)
+            throw new Error('Invalid BOT_ADAPTIVE_EMERGENCY_PROTECTION_MS');
     }
 
     key(data: Pick<AdaptiveDispatch, 'botConnectionId' | 'endpoint'>) {
@@ -391,7 +394,8 @@ export class AdaptiveDelivery {
                           postCutReplies: o.latestReplyStarted > (prior.emergencyCutAt ?? o.now) ? 1 : 0
                       },
                       operatorEmergency,
-                      model.minimumRate
+                      model.minimumRate,
+                      model.tuning!.emergencyProtectionMs
                   )
                 : { ...previous, lastTickAt: o.now };
             next.seenHttp = o.http;

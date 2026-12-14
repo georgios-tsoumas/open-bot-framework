@@ -163,11 +163,12 @@ alone is not evidence that the controller works in the live stack.
 
 ## Integrated state lifetime and rollback
 
-The runtime retains the tested dangerous boundary and successful-batch evidence
-in the existing per-connection Redis model. They survive worker restarts and live
-settings revisions; endpoint changes create a separate model. No automatic
-boundary expiry or scaling reset has been invented. Model retention remains the
-outer lifetime bound. Old allowances are not converted into healthy proof.
+Version 2.2.1 gives the emergency ceiling and dangerous boundary a shared
+lifetime of 120 seconds by default. A new emergency or an actual reduction while
+protected restarts the interval. A hold alone does not. The normal recovery
+checks still apply before upward probes can resume. Workers use the existing
+Redis cut timestamp when upgrading 2.2.0 models. A restart preserves the timer
+and successful-batch evidence. Endpoint changes create a separate model.
 
 The original model is saved once at `<model-key>:pre-operator` during upgrade,
 with the same retention. Rollback uses an explicit strategy across the entire

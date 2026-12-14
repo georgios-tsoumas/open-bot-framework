@@ -10,6 +10,15 @@ const field = (label: string, value: number, min: number, max: number, unit: str
     help
 });
 export const tuningFields = {
+    emergencyProtectionMs: field(
+        'Emergency protection',
+        120000,
+        1000,
+        86400000,
+        'ms',
+        'Recovery',
+        'Time after the last cut before healthy recovery can probe past the emergency ceiling.'
+    ),
     fixedRate: field(
         'Fixed sending rate',
         10,
@@ -366,6 +375,9 @@ export const tuningDefaults = (config?: ConfigService): AdaptiveTuning =>
                 config?.get('BOT_ADAPTIVE_INITIAL_RATE') ??
                     ((config?.get('BOT_ADAPTIVE_STRATEGY') ?? 'operator') === 'operator' ? 20 : 10)
             )
+        ),
+        emergencyProtectionMs: Number(
+            config?.get('BOT_ADAPTIVE_EMERGENCY_PROTECTION_MS') ?? tuningFields.emergencyProtectionMs.default
         ),
         replyTimeoutMs: Number(config?.get('BOT_ADAPTIVE_REPLY_TIMEOUT_MS') ?? 30000),
         maxPending: Number(config?.get('BOT_ADAPTIVE_MAX_PENDING') ?? 4096)

@@ -49,3 +49,9 @@ it('raises old initial-rate settings to the floor and permits a higher shared fl
     expect(controller({ BOT_ADAPTIVE_MIN_RATE: 20 }).initialRate).toBe(20);
     expect(() => controller({ BOT_ADAPTIVE_MIN_RATE: 9 })).toThrow('Invalid BOT_ADAPTIVE_MIN_RATE');
 });
+
+it('rejects invalid emergency protection durations at startup', () => {
+    expect(() => controller({ BOT_ADAPTIVE_EMERGENCY_PROTECTION_MS: 0 })).toThrow(
+        'Invalid BOT_ADAPTIVE_EMERGENCY_PROTECTION_MS'
+    );
+});
