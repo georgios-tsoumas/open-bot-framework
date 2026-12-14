@@ -132,6 +132,37 @@ integration('operator shared runtime', () => {
         expect((await read(base)).operator.mode).toBe('recover');
         expect((await read(base)).operator.redZone).toBe(40);
     });
+    it('shares expiry of a 2.2.0 boundary across workers and honors a live override', async () => {
+        const data = item(),
+            base = a.key(data);
+        await a.acquire(data);
+        const model = await read(base);
+        const time = await redis.time();
+        const now = Number(time[0]) * 1000 + Math.floor(Number(time[1]) / 1000);
+        model.operator = {
+            ...initialOperator(38),
+            mode: 'recover',
+            lastTickAt: now - 2000,
+            emergencyCutAt: now - 60000,
+            knownSafeRate: 40,
+            emergencyCeiling: 40,
+            redZone: 40
+        };
+        model.rate = 38;
+        await redis.set(`${base}:model`, JSON.stringify(model));
+        await redis.set(
+            `${base}:settings`,
+            JSON.stringify({ revision: 1, overrides: { emergencyProtectionMs: 30000 } })
+        );
+        await demand(base, 60);
+        const config = new ConfigService({ BOT_ADAPTIVE_ENABLED: true });
+        const worker = new AdaptiveDelivery(redis, config, prefix);
+        await Promise.all([worker.tick(), b.tick()]);
+        const recovered = await read(base);
+        expect(recovered.operator).toMatchObject({ mode: 'probe', rate: 40, redZone: null, emergencyCeiling: null });
+        expect(recovered.rate).toBe(40);
+    });
+
     it('upgrades old models at cold start without inventing healthy evidence and retains a rollback snapshot', async () => {
         const data = item(),
             base = a.key(data),

@@ -97,10 +97,17 @@ export class AdaptiveSettingsService implements OnModuleInit, OnModuleDestroy {
             fields: this.adaptive.operatorEnabled
                 ? Object.fromEntries(
                       Object.entries(tuningFields).filter(([key]) =>
-                          ['fixedRate', 'minimumRate', 'initialRate', 'replyTimeoutMs', 'maxPending'].includes(key)
+                          [
+                              'fixedRate',
+                              'minimumRate',
+                              'initialRate',
+                              'replyTimeoutMs',
+                              'maxPending',
+                              'emergencyProtectionMs'
+                          ].includes(key)
                       )
                   )
-                : tuningFields,
+                : Object.fromEntries(Object.entries(tuningFields).filter(([key]) => key !== 'emergencyProtectionMs')),
             history: row?.history ?? [],
             propagationMs: 6000,
             editable: this.adaptive.liveSettingsEnabled && this.addressable(bot),

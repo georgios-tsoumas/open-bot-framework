@@ -7,6 +7,10 @@ describe('advanced tuning validation', () => {
     const defaults = tuningDefaults();
     it('matches every default and supports clearing all overrides', () => {
         expect(validateTuning({}, defaults)).toEqual({});
+        expect(defaults.emergencyProtectionMs).toBe(120000);
+        expect(
+            tuningDefaults(new ConfigService({ BOT_ADAPTIVE_EMERGENCY_PROTECTION_MS: '45000' })).emergencyProtectionMs
+        ).toBe(45000);
         expect(validateTuning(defaults, defaults)).toEqual(defaults);
         expect(
             tuningDefaults(new ConfigService({ BOT_ADAPTIVE_ENABLED: true, BOT_ADAPTIVE_MIN_RATE: 20 })).minimumRate

@@ -156,12 +156,14 @@ preserves learned history. Pending adaptive observations retain their deadlines.
 The dashboard mode comes from current configuration even before any traffic, not
 from the environment default or an old chart sample.
 
-## Operator policy in 2.2.0
+## Operator policy in 2.2.1
 
 The operator controller displays incoming demand, sending allowance, completed
 reply rate, successful-batch rate, dangerous boundary, current mode and decision
-reason. Advanced controls expose only the applicable admission fields: enabled,
-fixed rate, minimum rate, cold start, reply deadline and maximum pending replies.
+reason. Advanced settings include Emergency protection under Recovery. The
+default is 120000 ms. Changing it applies to the current interval measured from
+the last cut. A healthy operator resumes normal probing after expiry. Limits on
+admission, fixed rate, cold start and pending replies are available separately.
 Earlier equilibrium-specific overrides remain readable for rollback but do not
 control operator transitions. The exact ramp, hold and emergency timings are
 listed in [the operator plan](operator-policy-plan.md).

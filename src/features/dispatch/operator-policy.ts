@@ -2,6 +2,7 @@
  * One decision per observation tick; error counts describe distinct outcomes
  * since the previous tick, not cumulative historical errors. */
 import assert from 'node:assert/strict';
+import { tuningFields } from './adaptive-tuning';
 
 export interface OperatorState {
     rate: number;
@@ -15,6 +16,7 @@ export interface OperatorState {
     lastTickAt: number | null;
     lastErrorAt: number | null;
     emergencyCutAt: number | null;
+    protectionSince?: number;
     emergencyEntries: number;
     rampBursts: number;
     changes: number;
@@ -59,7 +61,8 @@ export function operate(
     previous: OperatorState,
     observation: OperatorObservation,
     emergency: typeof operatorEmergency | null = null,
-    floor = 10
+    floor = 10,
+    protectionMs: number = tuningFields.emergencyProtectionMs.default
 ): OperatorState {
     const o = observation;
     assert(Number.isFinite(o.now) && Number.isFinite(o.demand) && o.demand >= 0);
@@ -68,13 +71,28 @@ export function operate(
     const elapsed = previous.lastTickAt === null ? 0 : (o.now - previous.lastTickAt) / 1000;
     s.lastTickAt = o.now;
     if (o.confirmedSafeRate > 0) s.knownSafeRate = Math.max(s.knownSafeRate, o.confirmedSafeRate);
-    if (s.emergencyCeiling !== null) s.emergencyCeiling = Math.max(floor, s.knownSafeRate || floor);
+    if (s.emergencyCeiling !== null) {
+        s.emergencyCeiling = Math.max(floor, s.knownSafeRate || floor);
+        // Existing 2.2.0 models already persist the cut time on the shared Redis clock.
+        s.protectionSince ??= s.emergencyCutAt ?? o.now;
+    }
     const target = Math.max(floor, o.demand + (o.waiting > 0 ? 5 : 0));
     function setRate(rate: number, reason: string) {
         s.rate = Math.max(floor, rate);
         s.peakRate = Math.max(s.peakRate ?? previous.rate, s.rate);
         s.reason = reason;
         if (s.rate !== previous.rate) s.changes++;
+        if (s.rate < previous.rate && s.emergencyCeiling !== null) s.protectionSince = o.now;
+    }
+    function expireProtection() {
+        if (s.protectionSince === undefined || o.now - s.protectionSince < protectionMs) return;
+        s.emergencyCeiling = null;
+        s.redZone = null;
+        s.peakRate = s.rate;
+        s.emergencyCutAt = null;
+        delete s.protectionSince;
+        s.mode = 'probe';
+        s.reason = 'emergency-protection-expired';
     }
     if (o.httpErrors || o.missingTimeouts) s.lastErrorAt = o.now;
 
@@ -84,6 +102,7 @@ export function operate(
         if (s.mode !== 'emergency') {
             s.mode = 'emergency';
             s.emergencyEntries++;
+            s.protectionSince = o.now;
             // Delayed distress may arrive after an earlier HTTP-triggered cut.
             // Remember the high-water mark, not the already-reduced emergency rate.
             s.redZone ??= s.peakRate ?? s.rate;
@@ -109,6 +128,7 @@ export function operate(
             s.mode = 'recover';
             s.nextAt = o.now + 2000;
             s.reason = 'emergency-stabilized';
+            expireProtection();
             s.persistentErrors = false;
         }
         return s;
@@ -158,6 +178,8 @@ export function operate(
         return s;
     }
 
+    // Expiry only removes the old bounds after recovery. Keep the two-second probe cadence.
+    if (s.mode === 'recover') expireProtection();
     const ceiling = Math.min(target, s.emergencyCeiling ?? Infinity);
     if (s.mode === 'ramp') {
         if (ceiling > s.rate) setRate(Math.min(ceiling, s.rate + 2 * elapsed), 'initial-additive-ramp');
