@@ -1,3 +1,4 @@
+import { advanceCapacitor, CapacitorSignals } from './capacitor-policy';
 import { RedisCommands } from '../redis/redis-commands';
 import { ConfigService } from '@nestjs/config';
 import { createHash } from 'crypto';
@@ -16,6 +17,11 @@ const integer = (config: ConfigService, name: string, fallback: number, min: num
     if (!Number.isSafeInteger(value) || value < min || value > max) throw new Error(`Invalid ${name}`);
     return value;
 };
+// A permit belongs to one POST attempt. Generation is captured at admission, never at ACK time.
+export interface FusePermit {
+    base?: string;
+    generation?: string;
+}
 export interface AdaptiveDispatch {
     botConnectionId?: string;
     endpoint: string;
@@ -28,7 +34,7 @@ export interface AdaptiveDispatch {
 export class AdaptiveDelivery {
     readonly enabled: boolean;
     readonly equilibriumEnabled: boolean;
-    readonly strategy: 'operator' | 'equilibrium' | 'errors' | 'latency';
+    readonly strategy: 'capacitor' | 'operator' | 'equilibrium' | 'errors' | 'latency';
     readonly operatorEnabled: boolean;
     readonly liveSettingsEnabled: boolean;
     readonly errorOptions: ErrorBoundaryOptions;
@@ -59,11 +65,11 @@ export class AdaptiveDelivery {
     ) {
         this.enabled = String(config.get('BOT_ADAPTIVE_ENABLED') ?? 'false') === 'true';
         const strategy = String(config.get('BOT_ADAPTIVE_STRATEGY') ?? 'operator');
-        if (!['operator', 'equilibrium', 'errors', 'latency'].includes(strategy))
+        if (!['capacitor', 'operator', 'equilibrium', 'errors', 'latency'].includes(strategy))
             throw new Error('Invalid BOT_ADAPTIVE_STRATEGY');
         this.strategy = strategy as typeof this.strategy;
         this.equilibriumEnabled = strategy === 'equilibrium';
-        this.operatorEnabled = strategy === 'operator';
+        this.operatorEnabled = strategy === 'operator' || strategy === 'capacitor';
         this.liveSettingsEnabled = this.operatorEnabled || this.equilibriumEnabled;
         this.errorOptions = {
             growthPercent: integer(config, 'BOT_ADAPTIVE_GROWTH_PERCENT', 25, 1, 100),
@@ -106,7 +112,10 @@ export class AdaptiveDelivery {
     private correlation(conversation: string) {
         return `${this.root}:conversation:${hash(conversation)}`;
     }
-    private request(data: AdaptiveDispatch) {
+    get admissionChannel() {
+        return this.root + ':registry:wake';
+    }
+    request(data: AdaptiveDispatch) {
         return `${this.key(data)}:request:${hash(data.activity.id!)}`;
     }
 
@@ -126,7 +135,10 @@ export class AdaptiveDelivery {
                 this.settingsCache.delete(base);
                 throw error;
             });
-        if (this.settingsCache.size >= 1024) this.settingsCache.delete(this.settingsCache.keys().next().value!);
+        if (this.settingsCache.size >= 1024) {
+            const oldest = this.settingsCache.keys().next();
+            if (!oldest.done) this.settingsCache.delete(oldest.value);
+        }
         this.settingsCache.set(base, { until: Date.now() + 1000, value });
         return value;
     }
@@ -137,9 +149,17 @@ export class AdaptiveDelivery {
         }
         const model = withMinimumRate(previous, settings.values.minimumRate);
         model.tuning = settings.values;
+
         model.settingsRevision = settings.revision;
         if (this.operatorEnabled) {
-            // Cold-start the new controller, preserving all old counters and learned cells.
+            // Untagged 2.2.1 state belongs to Empirical. Keep shared traffic counters
+            // and in-flight work, but never borrow the other policy's learned limits.
+            if (model.operator && (previous.tuning?.controller ?? 'operator') !== settings.values.controller) {
+                const restored = model.alternateOperator ?? initialOperator(settings.values.initialRate);
+                model.alternateOperator = model.operator;
+                model.operator = restored;
+                model.reason = restored.reason;
+            }
             // Never promote historical unverified allowance into successful-batch evidence.
             model.operator ??= initialOperator(settings.values.initialRate);
             model.operator.rate = Math.max(settings.values.minimumRate, model.operator.rate);
@@ -192,7 +212,7 @@ export class AdaptiveDelivery {
         throw new Error('Adaptive model upgrade contention; retry admission');
     }
 
-    async acquire(data: AdaptiveDispatch, retried = false, deadline = 0): Promise<number> {
+    async acquire(data: AdaptiveDispatch, retried = false, deadline = 0, permit?: FusePermit): Promise<number> {
         if (data.activity.type === 'typing') return 0;
         const base = this.key(data);
         const settings = await this.settings(base);
@@ -208,38 +228,50 @@ export class AdaptiveDelivery {
         }
         if (!data.activity.id) throw new Error('Adaptive dispatch requires an activity id');
         await this.upgradeBeforeAdmission(base, settings);
-        return Number(
-            await RedisCommands.reserveAdaptive.execute(
-                this.redis,
-                `${base}:model`,
-                `${base}:budget`,
-                this.request(data),
-                this.correlation(data.conversationId),
-                activityStreamKey(data.conversationId),
-                `${this.root}:registry`,
-                `${base}:admission`,
-                `${base}:admission-leases`,
-                JSON.stringify({
-                    ...initialModel(tuning.initialRate, tuning.minimumRate),
-                    tuning,
-                    settingsRevision: settings.revision,
-                    ...(this.operatorEnabled ? { operator: initialOperator(tuning.initialRate) } : {}),
-                    ...(this.equilibriumEnabled ? { equilibrium: initialEquilibrium(tuning.initialRate) } : {})
-                }),
-                base,
-                this.windowMs,
-                tuning.replyTimeoutMs,
-                this.retentionMs,
-                data.activity.id,
-                tuning.maxPending,
-                String(retried),
-                this.strategy === 'errors' ? this.errorOptions.backoffPercent : 0,
-                this.errorOptions.settlingWindows,
-                deadline,
-                2000, // Poll sleep is capped at 250 ms; a disappeared worker cannot strand the head.
-                String(this.guardEnabled || this.liveSettingsEnabled)
-            )
+        const result = await RedisCommands.reserveAdaptive.execute(
+            this.redis,
+            `${base}:model`,
+            `${base}:budget`,
+            this.request(data),
+            this.correlation(data.conversationId),
+            activityStreamKey(data.conversationId),
+            `${this.root}:registry`,
+            `${base}:admission`,
+            `${base}:admission-leases`,
+            JSON.stringify({
+                ...initialModel(tuning.initialRate, tuning.minimumRate),
+                tuning,
+                settingsRevision: settings.revision,
+                ...(this.operatorEnabled ? { operator: initialOperator(tuning.initialRate) } : {}),
+                ...(this.equilibriumEnabled ? { equilibrium: initialEquilibrium(tuning.initialRate) } : {})
+            }),
+            base,
+            this.windowMs,
+            tuning.replyTimeoutMs,
+            this.retentionMs,
+            data.activity.id,
+            tuning.maxPending,
+            String(retried),
+            this.strategy === 'errors' ? this.errorOptions.backoffPercent : 0,
+            this.errorOptions.settlingWindows,
+            deadline,
+            2000, // Poll sleep is capped at 250 ms; a disappeared worker cannot strand the head.
+            String(this.guardEnabled || this.liveSettingsEnabled),
+            this.operatorEnabled && tuning.controller === 'capacitor' ? '1' : '0'
         );
+        if (result === -2) {
+            // A peer already installed a different controller. Never send on a stale permit.
+            this.settingsCache.delete(base);
+            return 1;
+        }
+        if (Array.isArray(result)) {
+            if (permit) {
+                permit.base = base;
+                permit.generation = result[1];
+            }
+            return result[0];
+        }
+        return Number(result);
     }
 
     async observe(conversation: string, watermark: string | undefined, replyToId?: string) {
@@ -259,7 +291,8 @@ export class AdaptiveDelivery {
             this.request(data),
             `${this.key(data)}:admission`,
             `${this.key(data)}:admission-leases`,
-            skipped ? 'skipped' : this.operatorEnabled ? (transport ? 'transport' : 'application') : 'failed'
+            skipped ? 'skipped' : this.operatorEnabled ? (transport ? 'transport' : 'application') : 'failed',
+            this.operatorEnabled ? this.admissionChannel : ''
         );
     }
 
@@ -353,6 +386,8 @@ export class AdaptiveDelivery {
         next.failures += o.failed;
         next.skipped += o.skipped;
         next.updates++;
+        // Late replies still count in totals. Only the matching policy can learn their rate.
+        if (!!o.capacitor !== (model.tuning?.controller === 'capacitor')) return next;
         next.lastWindow = o.window;
         if (o.ok) next.previousReplyMs = o.latencySum / o.ok;
         if (o.sent > 0 && o.ok === o.sent && !o.failed && !o.skipped) {
@@ -366,16 +401,29 @@ export class AdaptiveDelivery {
             const result = await RedisCommands.readOperator.execute(this.redis, `${base}:model`, base);
             if (result.length !== 2) return;
             const model = this.model(result[0], settings);
-            const o = JSON.parse(result[1]) as {
-                now: number;
-                demand: number;
-                waiting: number;
-                http: number;
-                missing: number;
-                latestReplyStarted: number;
-            };
+            const o = JSON.parse(result[1]) as CapacitorSignals;
             const prior = model.operator!;
             if (prior.lastTickAt !== null && o.now - prior.lastTickAt < 1000) return;
+            if (model.tuning!.controller === 'capacitor' && model.tuning!.enabled) {
+                const release = advanceCapacitor(model, o);
+                if (
+                    await RedisCommands.commitModel.execute(
+                        this.redis,
+                        base + ':model',
+                        result[0],
+                        JSON.stringify(model),
+                        this.retentionMs,
+                        base + ':fuse',
+                        o.trip ?? '',
+                        o.last ?? 0,
+                        release ? '1' : '0'
+                    )
+                ) {
+                    this.summaries.set(base.slice(-16), model);
+                    return;
+                }
+                continue;
+            }
             // No catch-up leap after an idle process or restart. One measured second per decision.
             const previous = {
                 ...prior,
@@ -453,8 +501,17 @@ export class AdaptiveDelivery {
             connection,
             equilibrium: m.equilibrium,
             operator: m.operator,
+            capacitor:
+                m.tuning?.enabled && m.tuning.controller === 'capacitor' && m.capacitor
+                    ? {
+                          fused: !!m.capacitor.trip,
+                          filtered: m.capacitor.filtered,
+                          limit: m.capacitor.guard?.limit,
+                          stage: m.reason
+                      }
+                    : undefined,
             settingsRevision: m.settingsRevision ?? 0,
-            strategy: this.strategy,
+            strategy: this.operatorEnabled ? (m.tuning?.enabled ? m.tuning.controller : 'fixed') : this.strategy,
             adaptiveEnabled: this.liveSettingsEnabled ? (m.tuning?.enabled ?? this.enabled) : this.enabled,
             guardEnabled: this.liveSettingsEnabled ? (m.tuning?.enabled ?? this.enabled) : this.guardEnabled,
             replyPressure: m.guard,

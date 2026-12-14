@@ -3,6 +3,7 @@ export interface OperationsData {
     sampledAt: number;
     retentionMinutes: number;
     adaptiveEnabled: boolean;
+    adaptiveController?: string;
     deliveryMode?: 'adaptive' | 'fixed' | 'deployment' | 'dummy';
     fixedRate?: number | null;
     stackMode: boolean;

@@ -58,6 +58,9 @@ export interface ReplyGuardState {
     revalidations: number;
 }
 export interface AdaptiveModel {
+    // At most two adaptive policies per connection. Keep the inactive operator's state across switches.
+    alternateOperator?: import('./operator-policy').OperatorState;
+    capacitor?: import('./capacitor-policy').CapacitorMemory;
     operator?: import('./operator-policy').OperatorState;
     tuning?: import('./adaptive-tuning').AdaptiveTuning;
     settingsRevision?: number;
@@ -120,6 +123,7 @@ export interface RecoveryState {
     unresolved: number;
 }
 export interface ReplyObservation {
+    capacitor?: boolean;
     latencyBins?: Record<string, number>;
     sent: number;
     ok: number;

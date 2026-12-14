@@ -80,6 +80,21 @@ integration('durable advanced settings', () => {
         expect(reset.effective).toEqual(reset.defaults);
         await expect(service.save(bot.id, 1, {}, true)).rejects.toMatchObject({ status: 409 });
     });
+    it('persists the selected controller and its settings for a fresh worker', async () => {
+        await expect(service.save(bot.id, 0, { controller: 'unknown' }, true)).rejects.toMatchObject({ status: 400 });
+        await expect(service.save(bot.id, 0, { capacitorFilterSeconds: 0 }, true)).rejects.toMatchObject({
+            status: 400
+        });
+        const overrides = { enabled: true, controller: 'capacitor', capacitorResistanceSeconds: 7 };
+        await service.save(bot.id, 0, overrides, true);
+        const current = await service.read(bot.id);
+        expect(current.effective).toMatchObject(overrides);
+        expect(current.history[0].overrides).toEqual(overrides);
+        const worker = new AdaptiveDelivery(redis, new ConfigService(), prefix);
+        expect(await worker.tuningFor({ botConnectionId: bot.id, endpoint: bot.endpoint })).toMatchObject(overrides);
+        const restored = await service.save(bot.id, 1, { enabled: true }, true);
+        expect(restored.effective.controller).toBe('operator');
+    });
     it('validates writes and cascades stored configuration when the bot is removed', async () => {
         await expect(service.save(bot.id, 0, { minimumRate: 9 }, true)).rejects.toMatchObject({ status: 400 });
         await expect(service.save(bot.id, 0, {}, false)).rejects.toMatchObject({ status: 400 });

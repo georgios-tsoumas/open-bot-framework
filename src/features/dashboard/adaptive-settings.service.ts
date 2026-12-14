@@ -98,6 +98,10 @@ export class AdaptiveSettingsService implements OnModuleInit, OnModuleDestroy {
                 ? Object.fromEntries(
                       Object.entries(tuningFields).filter(([key]) =>
                           [
+                              'capacitorFilterSeconds',
+                              'capacitorResistanceSeconds',
+                              'capacitorReleaseSeconds',
+                              'capacitorHeadroomPercent',
                               'fixedRate',
                               'minimumRate',
                               'initialRate',
@@ -107,7 +111,11 @@ export class AdaptiveSettingsService implements OnModuleInit, OnModuleDestroy {
                           ].includes(key)
                       )
                   )
-                : Object.fromEntries(Object.entries(tuningFields).filter(([key]) => key !== 'emergencyProtectionMs')),
+                : Object.fromEntries(
+                      Object.entries(tuningFields).filter(
+                          ([key]) => key !== 'emergencyProtectionMs' && !key.startsWith('capacitor')
+                      )
+                  ),
             history: row?.history ?? [],
             propagationMs: 6000,
             editable: this.adaptive.liveSettingsEnabled && this.addressable(bot),
@@ -129,6 +137,8 @@ export class AdaptiveSettingsService implements OnModuleInit, OnModuleDestroy {
         let overrides: Partial<AdaptiveTuning>;
         try {
             overrides = validateTuning(values, tuningDefaults(this.config));
+            if (!this.adaptive.operatorEnabled && overrides.controller !== undefined)
+                throw new Error('This deployment uses a legacy strategy');
         } catch (error) {
             throw new BadRequestException((error as Error).message);
         }

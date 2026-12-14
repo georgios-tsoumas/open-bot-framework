@@ -5,9 +5,9 @@ export interface AdaptiveSettingsView {
     botId: string;
     revision: number;
     runtimeRevision: number | null;
-    defaults: Record<string, number | boolean>;
-    overrides: Record<string, number | boolean>;
-    effective: Record<string, number | boolean>;
+    defaults: Record<string, number | boolean | string>;
+    overrides: Record<string, number | boolean | string>;
+    effective: Record<string, number | boolean | string>;
     fields: Record<
         string,
         { label: string; default: number; min: number; max: number; unit: string; group: string; help: string }
@@ -18,8 +18,8 @@ export interface AdaptiveSettingsView {
         revision: number;
         at: string;
         actor: string;
-        overrides: Record<string, number | boolean>;
-        effective?: Record<string, number | boolean>;
+        overrides: Record<string, number | boolean | string>;
+        effective?: Record<string, number | boolean | string>;
     }>;
     restartOnly: Record<string, string | number>;
 }
@@ -27,7 +27,7 @@ export interface AdaptiveSettingsView {
 export function AdvancedAdaptiveSettings({ botId }: { botId: string }) {
     const [open, setOpen] = useState(false);
     const [data, setData] = useState<AdaptiveSettingsView | null>(null);
-    const [draft, setDraft] = useState<Record<string, number | boolean>>({});
+    const [draft, setDraft] = useState<Record<string, number | boolean | string>>({});
     const [acknowledged, setAcknowledged] = useState(false);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
@@ -59,6 +59,12 @@ export function AdvancedAdaptiveSettings({ botId }: { botId: string }) {
         };
     }, [botId, open, reload]);
     const changes = data ? Object.keys(draft).filter(key => draft[key] !== data.effective[key]) : [];
+    const selectable = data?.restartOnly.strategy === 'operator' || data?.restartOnly.strategy === 'capacitor';
+    const mode = !draft.enabled ? 'fixed' : selectable ? String(draft.controller ?? 'operator') : 'equilibrium';
+    const visible = (key: string) =>
+        mode === 'fixed'
+            ? key === 'fixedRate'
+            : key !== 'fixedRate' && (!key.startsWith('capacitor') || mode === 'capacitor');
     async function save() {
         if (!data) return;
         setBusy(true);
@@ -108,14 +114,6 @@ export function AdvancedAdaptiveSettings({ botId }: { botId: string }) {
                             overload the bot; shorter deadlines can classify legitimate slow work as failures.
                         </p>
                     </div>
-                    {data?.restartOnly.strategy === 'operator' && (
-                        <p className="text-xs text-content-muted">
-                            Operator policy: +2 msg/s each second during discovery; +2 every 2 seconds near capacity.
-                            Persistent transport errors retreat by 2; missing replies cut 10, at most every 5 seconds.
-                            Recovery requires 10 clean seconds and actual replies after the cut. Only applicable
-                            controls are shown below.
-                        </p>
-                    )}
                     {error && (
                         <p role="alert" className="text-sm text-red-500">
                             {error}
@@ -149,8 +147,8 @@ export function AdvancedAdaptiveSettings({ botId }: { botId: string }) {
                             </p>
                             {!data.editable && (
                                 <p className="ops-notice">
-                                    Live tuning is available for regular bot connections using the equilibrium
-                                    controller.
+                                    Live tuning requires a regular HTTP bot connection and a supported deployment
+                                    strategy.
                                 </p>
                             )}
                             <fieldset disabled={busy || !data.editable} className="space-y-5 disabled:opacity-60">
@@ -160,39 +158,53 @@ export function AdvancedAdaptiveSettings({ botId }: { botId: string }) {
                                 <select
                                     id="delivery-mode"
                                     className="ops-select"
-                                    value={draft.enabled ? 'adaptive' : 'fixed'}
-                                    onChange={e => setDraft({ ...draft, enabled: e.target.value === 'adaptive' })}
+                                    value={mode}
+                                    onChange={e => {
+                                        const choice = e.target.value;
+                                        setAcknowledged(false);
+                                        setNotice('');
+                                        setDraft({
+                                            ...draft,
+                                            enabled: choice !== 'fixed',
+                                            ...(selectable && choice !== 'fixed' ? { controller: choice } : {})
+                                        });
+                                    }}
                                 >
-                                    <option value="adaptive">Adaptive</option>
                                     <option value="fixed">Fixed</option>
+                                    {selectable ? (
+                                        <>
+                                            <option value="operator">Adaptive – Empirical</option>
+                                            <option value="capacitor">Adaptive – Capacitor</option>
+                                        </>
+                                    ) : (
+                                        <option value="equilibrium">Adaptive – Equilibrium</option>
+                                    )}
                                 </select>
                                 <p className="text-xs text-content-muted">
-                                    {draft.enabled
-                                        ? 'Adaptive mode learns and adjusts throughput from completed work and failures.'
-                                        : 'Fixed mode uses the rate below, shared across every worker for this connection. Deployment caps, retry cooldowns and conversation ordering remain in effect.'}
+                                    {mode === 'fixed'
+                                        ? 'All workers share this rate. Endpoint caps, retry cooldowns and conversation ordering still apply.'
+                                        : mode === 'capacitor'
+                                          ? 'Smooths demand with an RC filter. The limiter controls recovery and the fuse cuts admission to the minimum on a 502, reset or full POST timeout.'
+                                          : mode === 'operator'
+                                            ? 'The 2.2.1 controller raises throughput in small steps and backs off on transport failures and missing replies.'
+                                            : 'Adjusts throughput from completed work and failures.'}
                                 </p>
                                 {[
                                     ...new Set(
                                         Object.entries(data.fields)
-                                            .filter(([key]) =>
-                                                draft.enabled ? key !== 'fixedRate' : key === 'fixedRate'
-                                            )
+                                            .filter(([key]) => visible(key))
                                             .map(([, f]) => f.group)
                                     )
                                 ].map(group => (
                                     <details
                                         key={group}
                                         className="rounded-lg border border-current/10 p-4"
-                                        open={group === 'Admission'}
+                                        open={group === 'Admission' || group === 'Capacitor'}
                                     >
                                         <summary className="cursor-pointer text-sm font-semibold">{group}</summary>
                                         <div className="grid md:grid-cols-2 gap-5 mt-5">
                                             {Object.entries(data.fields)
-                                                .filter(
-                                                    ([key, f]) =>
-                                                        f.group === group &&
-                                                        (draft.enabled ? key !== 'fixedRate' : key === 'fixedRate')
-                                                )
+                                                .filter(([key, f]) => f.group === group && visible(key))
                                                 .map(([key, f]) => (
                                                     <div key={key}>
                                                         <label
@@ -237,8 +249,13 @@ export function AdvancedAdaptiveSettings({ botId }: { botId: string }) {
                                         <ul className="mt-2 space-y-1">
                                             {changes.map(key => (
                                                 <li key={key}>
-                                                    {data.fields[key]?.label || 'Adaptive mode'}:{' '}
-                                                    {String(data.effective[key])} → {String(draft[key])}
+                                                    {data.fields[key]?.label ||
+                                                        (key === 'controller' ? 'Controller' : 'Adaptive mode')}
+                                                    :{' '}
+                                                    {data.effective[key] === 'operator'
+                                                        ? 'Empirical'
+                                                        : String(data.effective[key])}{' '}
+                                                    → {draft[key] === 'operator' ? 'Empirical' : String(draft[key])}
                                                 </li>
                                             ))}
                                         </ul>

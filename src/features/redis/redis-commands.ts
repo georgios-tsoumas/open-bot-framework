@@ -29,16 +29,17 @@ export class RedisCommands {
             settlingWindows: number,
             deadline: number,
             leaseMs: number,
-            guardEnabled: string
+            guardEnabled: string,
+            ...fuse: [] | [capacitor: string]
         ],
-        number
+        number | [number, string]
     >('reserveAdaptive', 8, adaptive.reserveAdaptive);
     static readonly observeReply = new RedisScript<
         [correlationKey: string, replyToId: string, watermark: string],
         number
     >('observeReply', 1, adaptive.observeReply);
     static readonly finishReply = new RedisScript<
-        [requestKey: string, admissionKey: string, leasesKey: string, outcome: string],
+        [requestKey: string, admissionKey: string, leasesKey: string, outcome: string, wakeChannel: string],
         number
     >('finishReply', 3, adaptive.finishReply);
     static readonly scanConnections = new RedisScript<
@@ -87,7 +88,13 @@ export class RedisCommands {
         adaptive.readOperator
     );
     static readonly commitModel = new RedisScript<
-        [modelKey: string, previousModel: string, nextModel: string, retentionMs: number],
+        [
+            modelKey: string,
+            previousModel: string,
+            nextModel: string,
+            retentionMs: number,
+            ...fuse: [] | [key: string, generation: string, last: number, release: string]
+        ],
         number
     >('commitModel', 1, adaptive.commitModel);
     static readonly reserveEndpoint = new RedisScript<[budgetKey: string, rate: number, burst: number], number>(
@@ -120,7 +127,10 @@ export class RedisCommands {
             retentionSeconds: number,
             nextAttemptAt: number,
             outcome: string,
-            owner: string
+            owner: string,
+            base: string,
+            generation: string,
+            trip: string
         ],
         number
     >('recordAttemptOutcome', 3, delivery.recordAttemptOutcome);

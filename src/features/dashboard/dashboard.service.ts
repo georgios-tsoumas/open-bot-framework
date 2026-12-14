@@ -156,6 +156,7 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
             // Current saved configuration is authoritative even before the first sample,
             // or when historical samples describe a previously selected delivery mode.
             adaptiveEnabled: tuning?.enabled ?? this.adaptive.enabled,
+            adaptiveController: this.adaptive.operatorEnabled ? tuning?.controller : this.adaptive.strategy,
             deliveryMode: selected?.useDummyEndpoint
                 ? 'dummy'
                 : this.adaptive.liveSettingsEnabled
