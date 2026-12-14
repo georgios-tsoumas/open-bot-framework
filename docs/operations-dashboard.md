@@ -20,7 +20,9 @@ you know what you are doing.** Changes require reviewing the before/after values
 acknowledging the warning, and choosing **Save and apply**. Merely opening the
 panel or loading defaults/history does not change traffic.
 
-Live controls cover Adaptive / Fixed mode, fixed sending rate, minimum and cold-start allowances,
+Choose **Fixed**, **Adaptive – Empirical** (the 2.2.1 operator) or **[Adaptive – Capacitor](capacitor-worker.md)**. The selected mode appears beside the bot name. Capacitor adds live controls for RC time constant, queue resistance, limiter release and headroom. The controller card shows the latest sampled filter output, limiter level and fuse state.
+
+Available controls depend on the strategy. They include fixed sending rate, minimum and cold-start allowances,
 pending-reply limits and deadlines, failure backoff and fallback, growth holds,
 recovery steps, discovery steps, demand qualification, learning half-lives, and
 delay sensitivity. Field descriptions include units, valid ranges and effective
@@ -43,8 +45,8 @@ Neither applies until saved. Concurrent edits return a conflict rather than
 overwriting another session. The API requires the existing admin JWT; bot and
 Direct Line tokens cannot read or write these settings.
 
-Live tuning is available for regular HTTP bot connections using the operator or equilibrium
-controller. Dummy endpoints bypass it. Strategy, observation window and history
+Live tuning is available for regular HTTP bot connections using the operator, capacitor or legacy equilibrium
+controller. Dummy endpoints bypass it. The deployment default, observation window and history
 retention are read-only deployment settings. Process roles, Kafka topology,
 worker resource limits, HTTP retry/Retry-After policy and transport timeouts stay
 deployment configuration; they are not controller tuning values. Keep deployment

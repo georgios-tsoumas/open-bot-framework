@@ -73,7 +73,7 @@ class ApiClient {
   async saveAdaptiveSettings(
       botId: string,
       revision: number,
-      overrides: Record<string, number | boolean>,
+      overrides: Record<string, number | boolean | string>,
       acknowledged: boolean
   ): Promise<AdaptiveSettingsView> {
       return (

@@ -1,4 +1,6 @@
-import { isOperatorTransportFailure } from './operator-signals';
+import { AdmissionWakeups } from './admission-wakeups';
+import type { FusePermit } from './adaptive-delivery';
+import { isOperatorTransportFailure, tripsFuse } from './operator-signals';
 import { RedisCommands } from '../redis/redis-commands';
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { Consumer, EachBatchPayload } from 'kafkajs';
@@ -46,6 +48,7 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
     private retryAttempts = 0;
     private retryingTasks = 0;
     private readonly retry: BotDeliveryRetry;
+    private admission?: AdmissionWakeups;
     private readonly elastic?: ElasticWorkers;
     private readonly loop = monitorEventLoopDelay({ resolution: 20 });
     private readonly workerRssLimit: number;
@@ -156,6 +159,10 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
             );
             apm.captureError(event.payload.error, { custom: { group: event.payload.groupId } });
         });
+        if (this.dispatch.adaptive.operatorEnabled && this.dispatch.subscriber) {
+            this.admission = new AdmissionWakeups(this.dispatch.subscriber, this.dispatch.adaptive.admissionChannel);
+            await this.admission.start();
+        }
         await this.consumer.connect();
         await this.consumer.subscribe({ topics: [this.dispatch.topic], fromBeginning: true });
         await this.consumer.run({
@@ -374,6 +381,11 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                 // Every attempt must reacquire rate/adaptive admission, not just the first send.
                 let waiting = false;
                 let backingOff = false;
+                const permit: FusePermit = {};
+                const ticket =
+                    this.admission && data.activity.id && data.activity.type !== 'typing'
+                        ? this.admission.watch(this.dispatch.adaptive.request(data))
+                        : undefined;
                 try {
                     while (valid() && Date.now() < deadline) {
                         const backoff = Math.max(0, nextAttemptAt - Date.now());
@@ -392,7 +404,21 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                             });
                             return true;
                         }
-                        const delay = cooldown || (await this.dispatch.adaptive.acquire(data, attempts > 0, deadline));
+                        if (
+                            this.dispatch.adaptive.operatorEnabled &&
+                            deadline - Date.now() < 50 &&
+                            (await this.dispatch.adaptive.enabledFor(data)) &&
+                            (await this.dispatch.adaptive.tuningFor(data)).controller === 'capacitor'
+                        ) {
+                            await this.dispatch.adaptive.fail(data, true);
+                            await this.finish(record, 'expired', {
+                                attempts,
+                                detail: 'less than 50 ms left for bot acknowledgement'
+                            });
+                            return true;
+                        }
+                        const delay =
+                            cooldown || (await this.dispatch.adaptive.acquire(data, attempts > 0, deadline, permit));
                         if (delay < 0) {
                             await this.dispatch.adaptive.fail(data, true);
                             await this.finish(record, 'rejected', {
@@ -410,9 +436,14 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                             backingOff = true;
                             this.retryingTasks++;
                         }
-                        await sleep(Math.max(1, Math.min(delay, 250, deadline - Date.now())));
+                        // Recheck the endpoint and FIFO after a hint. Retry-After and
+                        // retry backoff have their own clocks and are never interrupted.
+                        const ms = Math.max(1, Math.min(delay, 250, deadline - Date.now()));
+                        if (ticket && !cooldown) await ticket.wait(ms);
+                        else await sleep(ms);
                     }
                 } finally {
+                    ticket?.close();
                     if (waiting) this.rateLimitedTasks--;
                     if (backingOff) this.retryingTasks--;
                 }
@@ -461,6 +492,7 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                 let retryAfter: unknown;
                 let queueBudgetTimeout = false;
                 let transportFailure = false;
+                let trip = false;
                 const httpTimeout = Math.max(1, Math.min(timeout, deadline - Date.now()));
                 this.accountHttp();
                 this.activeBotRequests++;
@@ -485,6 +517,13 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                         httpTimeout,
                         positiveInteger(this.dispatch.config, 'BOT_HTTP_TIMEOUT_MS', 5000)
                     );
+                    trip =
+                        !!permit.base &&
+                        tripsFuse(
+                            error,
+                            httpTimeout,
+                            positiveInteger(this.dispatch.config, 'BOT_HTTP_TIMEOUT_MS', 5000)
+                        );
                     retryable = this.retry.retryable(error);
                     if (axios.isAxiosError(error)) {
                         status = error.response?.status;
@@ -514,7 +553,10 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                             retention,
                             nextAttemptAt,
                             outcome,
-                            owner
+                            owner,
+                            permit.base ?? '',
+                            permit.generation ?? '',
+                            trip ? '1' : '0'
                         );
                         if (!stored) throw new Error('Dispatch conversation ownership lost');
                         break;
@@ -638,5 +680,6 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
         await this.scheduler.drain();
         await Promise.all([...this.progress.values()].map(state => state.commit));
         await this.consumer.disconnect();
+        await this.admission?.stop();
     }
 }

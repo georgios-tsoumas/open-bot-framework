@@ -83,7 +83,7 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
         @Inject(REDIS_CLIENT) readonly redis: Redis,
         readonly config: ConfigService,
         @Optional() private readonly health?: DispatchHealthService,
-        @Optional() @Inject(REDIS_SUBSCRIBER) private readonly subscriber?: Redis
+        @Optional() @Inject(REDIS_SUBSCRIBER) readonly subscriber?: Redis
     ) {
         this.prefix = config.get<string>('DISPATCH_PREFIX') || 'obf-v2-kafka';
         this.adaptive = new AdaptiveDelivery(redis, config, this.prefix);
@@ -328,7 +328,7 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
                 jobId,
                 data: { ...data, deadline: data.deadline ?? data.queuedAt + this.maxAgeMs }
             };
-            const raw = (await RedisCommands.enqueueReceipt.execute(
+            const raw = await RedisCommands.enqueueReceipt.execute(
                 this.redis,
                 receiptKey,
                 this.admissionKey(),
@@ -338,7 +338,7 @@ export class DispatchService implements OnModuleInit, OnModuleDestroy {
                 candidate.data.deadline!,
                 jobId,
                 this.adaptive.operatorEnabled && data.activity.type !== 'typing' ? this.adaptive.key(data) : ''
-            )) as string | null;
+            );
             if (!raw) throw new ServiceUnavailableException('Bot queue at capacity');
             const record = JSON.parse(raw) as DispatchRecord;
             if (record.data.fingerprint !== data.fingerprint)

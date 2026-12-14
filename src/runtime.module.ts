@@ -1,3 +1,4 @@
+import { version } from '../package.json';
 import { Controller, Get, Inject, Module, Res, Optional } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { JwtModule } from '@nestjs/jwt';
@@ -26,7 +27,7 @@ export class RuntimeHealthController {
         @Optional() private readonly processLoad?: ProcessLoadService
     ) {}
     @Get() live() {
-        return { status: 'ok', version: '2.0.0' };
+        return { status: 'ok', version };
     }
     @Get('ready') ready(@Res({ passthrough: true }) reply: FastifyReply) {
         const healthy =

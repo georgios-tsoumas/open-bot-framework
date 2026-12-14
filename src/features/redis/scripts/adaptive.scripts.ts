@@ -16,10 +16,14 @@ local function finish(marker,key,outcome,latency)
   local signalOutcome=outcome
   if outcome=='transport' or outcome=='application' then outcome='failed' end
   if marker.operator then
-    local signals=marker.base..':operator-signals'
+    local signals=marker.base..(marker.capacitor and ':capacitor-signals' or ':operator-signals')
     if signalOutcome=='transport' then redis.call('HINCRBY',signals,'http',1)
     elseif signalOutcome=='failed' then redis.call('HINCRBY',signals,'missing',1)
     elseif outcome=='ok' then
+      redis.call('HINCRBY',signals,'confirmed',1)
+      if marker.fuse and redis.call('HGET',marker.base..':fuse','trip')==marker.fuse then
+        redis.call('HSET',marker.base..':fuse','reply',1)
+      end
       local latest=tonumber(redis.call('HGET',signals,'latestReplyStarted') or '0')
       if marker.started>latest then redis.call('HSET',signals,'latestReplyStarted',marker.started) end
     end
@@ -88,8 +92,23 @@ local function finish(marker,key,outcome,latency)
 end
 `;
 
-export const reserveAdaptive = `${clock}${finish}
-          local existing=redis.call('GET',KEYS[3]); if existing then return 0 end
+// Wake one successor across replicas. Timed polling still covers a lost notification.
+const wakeHead = `
+local function wakeHead(queue,channel)
+  if channel and channel~='' then
+    local nextKey=redis.call('ZRANGE',queue,0,0)[1]
+    if nextKey then redis.call('PUBLISH',channel,nextKey) end
+  end
+end
+`;
+
+export const reserveAdaptive = `${clock}${finish}${wakeHead}
+          local channel=ARGV[14]=='1' and KEYS[6]..':wake' or nil
+          local existing=redis.call('GET',KEYS[3])
+          if existing then
+            if ARGV[14]=='1' then return {0,cjson.decode(existing).fuse or ''} end
+            return 0
+          end
           -- Expiry can lower the allowance. Process it before reading the model,
           -- so this admission also respects the new generation and settling pause.
           for _,k in ipairs(redis.call('HVALS',KEYS[4])) do
@@ -108,6 +127,7 @@ export const reserveAdaptive = `${clock}${finish}
           local minimum=incoming.minimumRate or 10
           -- An older worker cache cannot undo an already applied newer revision.
           if (model.settingsRevision or 0)>(incoming.settingsRevision or 0) and model.tuning then
+            if model.operator and (not model.tuning.enabled or (model.tuning.controller or 'operator')~=(incoming.tuning.controller or 'operator')) then return -2 end
             minimum=model.tuning.minimumRate
             ARGV[4]=tostring(model.tuning.replyTimeoutMs)
             ARGV[7]=tostring(model.tuning.maxPending)
@@ -130,6 +150,7 @@ export const reserveAdaptive = `${clock}${finish}
           for _,key in ipairs(expired) do
             redis.call('ZREM',admission,key); redis.call('ZREM',leases,key)
           end
+          if #expired>0 then wakeHead(admission,channel) end
           local deadline=tonumber(ARGV[11]); local lease=now+tonumber(ARGV[12])
           if deadline>0 then
             if now>=deadline then
@@ -137,7 +158,8 @@ export const reserveAdaptive = `${clock}${finish}
             end
             lease=math.min(lease,deadline)
           end
-          if not redis.call('ZSCORE',admission,KEYS[3]) then
+          local queued=redis.call('ZSCORE',admission,KEYS[3])
+          if not queued then
             if redis.call('ZCARD',admission)>=tonumber(ARGV[7]) then return outage and -1 or 100 end
             local ticket=redis.call('HINCRBY',KEYS[2],'admissionSequence',1)
             redis.call('ZADD',admission,ticket,KEYS[3])
@@ -149,14 +171,26 @@ export const reserveAdaptive = `${clock}${finish}
           local head=redis.call('ZRANGE',admission,0,0)[1]
           local headLease=head and tonumber(redis.call('ZSCORE',leases,head))
           if head and (not headLease or headLease<=now) then
-            redis.call('ZREM',admission,head); redis.call('ZREM',leases,head); return 1
+            redis.call('ZREM',admission,head); redis.call('ZREM',leases,head); wakeHead(admission,channel); return 1
           end
           if not model.equilibrium and not model.operator and model.errorProbe and model.errorProbe.cooldownUntil and now<model.errorProbe.cooldownUntil then
             return math.max(1,math.ceil(model.errorProbe.cooldownUntil-now))
           end
           if redis.call('ZCARD',ARGV[2]..':pending') >= tonumber(ARGV[7]) then return outage and -1 or 100 end
           local stamp=tonumber(redis.call('HGET',KEYS[2],'stamp') or now)
-          local tokens=math.min(1,tonumber(redis.call('HGET',KEYS[2],'tokens') or '1')+math.max(0,now-stamp)*model.rate/1000)
+          -- Carry fractional time lost to millisecond rounding and wake-up jitter
+          -- only under contention. Bound credit to 5 ms and a quarter permit.
+          -- A fresh arrival cannot bank idle time or spend a second permit at once.
+          local credit=channel and (queued or head~=KEYS[3]) and math.min(0.25,model.rate*0.005) or 0
+          local tokens=math.min(1+credit,tonumber(redis.call('HGET',KEYS[2],'tokens') or '1')+math.max(0,now-stamp)*model.rate/1000)
+          -- Reprice the interval since the last permit at the shared floor. No
+          -- pre-trip credit or worker-local reservation can bypass this check.
+          local fuse=ARGV[14]=='1' and redis.call('HGET',ARGV[2]..':fuse','trip') or nil
+          if fuse then
+            model.rate=minimum
+            local last=tonumber(redis.call('HGET',KEYS[2],'lastPermit') or '0')
+            tokens=math.max(0,math.min(1,(now-last)*minimum/1000))
+          end
           local rank=redis.call('ZRANK',admission,KEYS[3])
           if rank>0 or tokens<1 then
             if outage then
@@ -168,8 +202,9 @@ export const reserveAdaptive = `${clock}${finish}
             return math.max(1,math.min(250,math.ceil((rank+1-tokens)*1000/model.rate)))
           end
           redis.call('ZREM',admission,KEYS[3]); redis.call('ZREM',leases,KEYS[3])
+          wakeHead(admission,channel)
           local denied=tonumber(redis.call('HGET',KEYS[2],'denied') or '0')
-          redis.call('HSET',KEYS[2],'stamp',now,'tokens',tokens-1,'denied',0); redis.call('PEXPIRE',KEYS[2],ARGV[5])
+          redis.call('HSET',KEYS[2],'stamp',now,'tokens',tokens-1,'denied',0,'lastPermit',now); redis.call('PEXPIRE',KEYS[2],ARGV[5])
           local epoch=math.floor(now/tonumber(ARGV[3])); local cohort=ARGV[2]..':cohort:'..epoch
           if ARGV[13]=='true' then
             redis.call('HSETNX',KEYS[2],'ageHistoryStartedAt',now)
@@ -178,8 +213,10 @@ export const reserveAdaptive = `${clock}${finish}
             redis.call('HINCRBY',sk,'a'..math.floor((now-epoch*tonumber(ARGV[3]))/250),1)
             redis.call('PEXPIRE',sk,tonumber(ARGV[3])*32)
           end
+          if channel then cohort=cohort..':capacitor' end
           local cr=redis.call('GET',cohort)
           local c=cr and cjson.decode(cr) or {sent=0,done=0,ok=0,failed=0,skipped=0,latencySum=0,allowanceSum=0,demand=0,window=epoch,windowMs=tonumber(ARGV[3])}
+          if channel then c.capacitor=true end
           c.sent=c.sent+1; c.allowanceSum=c.allowanceSum+model.rate; c.demand=c.demand+denied
           redis.call('SET',cohort,cjson.encode(c),'PX',ARGV[5]); redis.call('ZADD',ARGV[2]..':cohorts',epoch,cohort)
           redis.call('PEXPIRE',ARGV[2]..':cohorts',ARGV[5])
@@ -196,6 +233,8 @@ export const reserveAdaptive = `${clock}${finish}
           end
           local marker={base=ARGV[2],activity=ARGV[6],started=now,deadline=now+tonumber(ARGV[4]),baseline=baseline,cohort=cohort,correlation=KEYS[4],ttl=tonumber(ARGV[5]),ambiguous=ambiguous,retried=ARGV[8]=='true',window=epoch,allowance=model.rate,generation=model.errorProbe and model.errorProbe.generation or 0,windowMs=tonumber(ARGV[3]),settlingWindows=tonumber(ARGV[10])}
           marker.operator=model.operator~=nil
+          marker.fuse=fuse
+          if channel then marker.capacitor=true end
           if marker.operator then redis.call('ZREM',ARGV[2]..':operator-queued',ARGV[6]) end
           marker.guard=ARGV[13]=='true'
           if marker.guard then
@@ -209,6 +248,7 @@ export const reserveAdaptive = `${clock}${finish}
           redis.call('SET',KEYS[3],cjson.encode(marker),'PX',ARGV[5])
           redis.call('HSET',KEYS[4],ARGV[6],KEYS[3]); redis.call('PEXPIRE',KEYS[4],ARGV[5])
           redis.call('ZADD',ARGV[2]..':pending',now+tonumber(ARGV[4]),KEYS[3]); redis.call('PEXPIRE',ARGV[2]..':pending',ARGV[5])
+          if ARGV[14]=='1' then return {0,fuse or ''} end
           return 0`;
 
 export const observeReply = `${clock}${finish}
@@ -226,8 +266,10 @@ export const observeReply = `${clock}${finish}
           if marker.retried or (ARGV[1]=='' and marker.ambiguous) then finish(marker,key,'skipped',0); return 0 end
           finish(marker,key,'ok',math.max(0,tonumber(ms)-marker.started)); return 1`;
 
-export const finishReply = `${finish}
-          redis.call('ZREM',KEYS[2],KEYS[1]); redis.call('ZREM',KEYS[3],KEYS[1])
+export const finishReply = `${finish}${wakeHead}
+          local removed=redis.call('ZREM',KEYS[2],KEYS[1])
+          redis.call('ZREM',KEYS[3],KEYS[1])
+          if removed>0 then wakeHead(KEYS[2],ARGV[2]) end
           local raw=redis.call('GET',KEYS[1]); if not raw then return 0 end
           finish(cjson.decode(raw),KEYS[1],ARGV[1],0); return 1`;
 
@@ -334,9 +376,21 @@ export const readPressure = `${clock}
           return {raw,cjson.encode(o)}`;
 
 export const commitModel = `${adaptiveDecision}${backupUpgrade}if redis.call('GET',KEYS[1])~=ARGV[1] then return 0 end
+             -- A delayed tick cannot undo a new trip or a renewed ten-second window.
+             if ARGV[4] then
+               local f=redis.call('HMGET',ARGV[4],'trip','last','ack','reply')
+               if (f[1] or '')~=ARGV[5] or (f[2] or '0')~=ARGV[6] then return 0 end
+               if ARGV[7]=='1' then
+                 local t=redis.call('TIME')
+                 local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000)
+                 if not f[1] or not f[3] or not f[4] or now-tonumber(f[2])<10000 then return 0 end
+               end
+             end
              backupUpgrade(KEYS[1],ARGV[1],ARGV[2],ARGV[3])
              recordDecision(KEYS[1],ARGV[1],ARGV[2])
-             redis.call('SET',KEYS[1],ARGV[2],'PX',ARGV[3]); return 1`;
+             redis.call('SET',KEYS[1],ARGV[2],'PX',ARGV[3])
+             if ARGV[7]=='1' then redis.call('DEL',ARGV[4]) end
+             return 1`;
 
 /** Read counters and Redis time atomically. The model CAS consumes counters once. */
 export const readOperator = `${clock}
@@ -344,7 +398,11 @@ local raw=redis.call('GET',KEYS[1]); if not raw then return {} end
 local base=ARGV[1]
 redis.call('ZREMRANGEBYSCORE',base..':operator-demand','-inf',now-1000)
 redis.call('ZREMRANGEBYSCORE',base..':operator-queued','-inf',now)
-local v=redis.call('HMGET',base..':operator-signals','http','missing','latestReplyStarted')
+local tuning=cjson.decode(raw).tuning
+local signalKey=base..((tuning and tuning.controller=='capacitor') and ':capacitor-signals' or ':operator-signals')
+local v=redis.call('HMGET',signalKey,'http','missing','latestReplyStarted','confirmed')
+local f=redis.call('HMGET',base..':fuse','trip','last','ack','reply')
 return {raw,cjson.encode({now=now,demand=redis.call('ZCARD',base..':operator-demand'),
 waiting=redis.call('ZCARD',base..':operator-queued'),http=tonumber(v[1]) or 0,
-missing=tonumber(v[2]) or 0,latestReplyStarted=tonumber(v[3]) or 0})}`;
+missing=tonumber(v[2]) or 0,latestReplyStarted=tonumber(v[3]) or 0,confirmed=tonumber(v[4]) or 0,
+trip=f[1] or nil,last=tonumber(f[2]),ack=f[3]=='1',reply=f[4]=='1'})}`;

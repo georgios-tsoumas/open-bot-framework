@@ -10,6 +10,42 @@ const field = (label: string, value: number, min: number, max: number, unit: str
     help
 });
 export const tuningFields = {
+    capacitorFilterSeconds: field(
+        'RC time constant',
+        3.926084794923841,
+        0.1,
+        120,
+        's',
+        'Capacitor',
+        'Smoothing time for rising and falling demand. Longer values reduce the effect of traffic spikes.'
+    ),
+    capacitorResistanceSeconds: field(
+        'Queue resistance',
+        5,
+        1,
+        120,
+        's',
+        'Capacitor',
+        'Divide the number waiting by this interval to sustain the current rate as arrivals fall.'
+    ),
+    capacitorReleaseSeconds: field(
+        'Limiter release',
+        10,
+        1,
+        120,
+        's',
+        'Capacitor',
+        'Time constant for returning toward the sustained rate after the fuse resets.'
+    ),
+    capacitorHeadroomPercent: field(
+        'Limiter headroom',
+        5,
+        0,
+        90,
+        '%',
+        'Capacitor',
+        'Reserve this share of demonstrated throughput during recovery.'
+    ),
     emergencyProtectionMs: field(
         'Emergency protection',
         120000,
@@ -362,18 +398,22 @@ export const tuningFields = {
         'Maximum downward movement per delay decision, independent of failure backoff.'
     )
 } as const;
-export type AdaptiveTuning = { [K in keyof typeof tuningFields]: number } & { enabled: boolean };
+export type AdaptiveTuning = { [K in keyof typeof tuningFields]: number } & {
+    enabled: boolean;
+    controller: 'operator' | 'capacitor';
+};
 export type TuningEnvelope = { revision: number; overrides: Partial<AdaptiveTuning> };
 export const tuningDefaults = (config?: ConfigService): AdaptiveTuning =>
     ({
         ...Object.fromEntries(Object.entries(tuningFields).map(([key, spec]) => [key, spec.default])),
+        controller: config?.get('BOT_ADAPTIVE_STRATEGY') === 'capacitor' ? 'capacitor' : 'operator',
         enabled: String(config?.get('BOT_ADAPTIVE_ENABLED') ?? 'false') === 'true',
         minimumRate: Number(config?.get('BOT_ADAPTIVE_MIN_RATE') ?? 10),
         initialRate: Math.max(
             Number(config?.get('BOT_ADAPTIVE_MIN_RATE') ?? 10),
             Number(
                 config?.get('BOT_ADAPTIVE_INITIAL_RATE') ??
-                    ((config?.get('BOT_ADAPTIVE_STRATEGY') ?? 'operator') === 'operator' ? 20 : 10)
+                    (['operator', 'capacitor'].includes(config?.get('BOT_ADAPTIVE_STRATEGY') ?? 'operator') ? 20 : 10)
             )
         ),
         emergencyProtectionMs: Number(
@@ -385,9 +425,11 @@ export const tuningDefaults = (config?: ConfigService): AdaptiveTuning =>
 
 export function validateTuning(value: unknown, defaults: AdaptiveTuning): Partial<AdaptiveTuning> {
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Settings must be an object');
-    const result: Record<string, number | boolean> = {};
-    for (const [key, input] of Object.entries(value)) {
-        if (key === 'enabled') {
+    const result: Record<string, number | boolean | string> = {};
+    for (const [key, input] of Object.entries(value as Record<string, unknown>)) {
+        if (key === 'controller') {
+            if (input !== 'operator' && input !== 'capacitor') throw new Error('Invalid adaptive controller');
+        } else if (key === 'enabled') {
             if (typeof input !== 'boolean') throw new Error('enabled must be a boolean');
         } else {
             if (!Object.hasOwn(tuningFields, key)) throw new Error(`Unknown setting: ${key}`);

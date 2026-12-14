@@ -1,3 +1,4 @@
+import { version } from '../../package.json';
 import React from 'react';
 import { Link, NavLink, Outlet, useLocation, useParams } from 'react-router-dom';
 import { Bot, KeyRound, MessageSquare, LogOut, Moon, Sun, ChevronRight, Activity, Menu, X } from 'lucide-react';
@@ -87,9 +88,10 @@ const Sidebar: React.FC = () => {
                         </>
                     )}
                 </nav>
-                <div className="mx-4 mb-5 rounded-xl border border-border p-3">
-                    <p className="text-xs font-medium">Built for conversation.</p>
-                    <p className="text-[11px] text-content-muted mt-1">Observe. Adapt. Deliver.</p>
+                <div className="mx-5 mb-5 border-t border-border pt-4 text-xs text-content-muted">
+                    <span className="font-mono tabular-nums" aria-label="Open Bot Framework version">
+                        v{version}
+                    </span>
                 </div>
             </aside>
         </>

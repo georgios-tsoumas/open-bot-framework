@@ -11,6 +11,19 @@ export const claimAttempt = `if redis.call('GET',KEYS[3]) ~= ARGV[1] then return
                      redis.call('SET',KEYS[1],'started','EX',ARGV[2]); return count`;
 
 export const recordAttemptOutcome = `if redis.call('GET',KEYS[3]) ~= ARGV[5] then return 0 end
+-- Attach the fuse to the first atomic receipt write. A repeated write after a lost
+-- Redis response must not re-trip the same attempt. An ACK can arrive after a reply.
+if ARGV[6] and ARGV[6]~='' and redis.call('GET',KEYS[1])=='started' then
+  local fuse=ARGV[6]..':fuse'
+  if ARGV[8]=='1' then
+    local t=redis.call('TIME')
+    local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000)
+    redis.call('HSETNX',fuse,'trip',ARGV[5]..':'..t[1]..':'..t[2])
+    redis.call('HSET',fuse,'last',now)
+  elseif ARGV[4]=='acknowledged' and ARGV[7]~='' and redis.call('HGET',fuse,'trip')==ARGV[7] then
+    redis.call('HSET',fuse,'ack',1)
+  end
+end
                              redis.call('SET',KEYS[1],ARGV[1],'EX',ARGV[2]);
                              redis.call('HSET',KEYS[2],'nextAttemptAt',ARGV[3],'outcome',ARGV[4]);
                              redis.call('EXPIRE',KEYS[2],ARGV[2]); return 1`;

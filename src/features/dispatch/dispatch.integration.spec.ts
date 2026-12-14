@@ -303,6 +303,29 @@ integration('v2 Kafka dispatch with real Redis receipts', () => {
             expect((await dispatch.status(item.activity.id!))?.state).toBe('acknowledged');
     });
 
+    it('shares a Capacitor trip from a real bot 502 and still retries in conversation order', async () => {
+        const controller = new AdaptiveDelivery(
+            redis,
+            new ConfigService({ BOT_ADAPTIVE_STRATEGY: 'capacitor', BOT_ADAPTIVE_ENABLED: true }),
+            dispatch.prefix
+        );
+        Object.assign(dispatch, { adaptive: controller });
+        await startWorker();
+        const first = data('1', 'fused'),
+            second = data('2', 'fused');
+        responses.set(first.activity.id!, [{ status: 502 }, { status: 200 }]);
+        await dispatch.enqueue(first);
+        await dispatch.enqueue(second);
+        await wait(async () => (await dispatch.status(second.activity.id!))?.state === 'acknowledged');
+        expect(received).toEqual([first.activity.id, first.activity.id, second.activity.id]);
+        const key = controller.key(first) + ':fuse';
+        expect(await redis.hget(key, 'trip')).toBeTruthy();
+        expect(await redis.hget(key, 'ack')).toBe('1');
+        expect(await redis.hget(key, 'reply')).toBeNull();
+        await controller.observe(second.conversationId, 'v2:' + Date.now() + '-0', second.activity.id);
+        expect(await redis.hget(key, 'reply')).toBe('1');
+    });
+
     it('recovers a connection reset with a retry instead of losing the message', async () => {
         await startWorker();
         const item = data('1');
@@ -358,7 +381,9 @@ integration('v2 Kafka dispatch with real Redis receipts', () => {
 
     it('retains a known Retry-After when saving the HTTP outcome temporarily fails', async () => {
         await startWorker();
-        const evaluate = RedisCommands.recordAttemptOutcome.execute.bind(RedisCommands.recordAttemptOutcome);
+        const evaluate = RedisCommands.recordAttemptOutcome.execute.bind(
+            RedisCommands.recordAttemptOutcome
+        ) as typeof RedisCommands.recordAttemptOutcome.execute;
         let failures = 0;
         const spy = jest.spyOn(RedisCommands.recordAttemptOutcome, 'execute').mockImplementation((...args) => {
             if (args[0] === redis && failures++ < 2) return Promise.reject(new Error('injected receipt outage'));
