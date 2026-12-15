@@ -402,7 +402,12 @@ local tuning=cjson.decode(raw).tuning
 local signalKey=base..((tuning and tuning.controller=='capacitor') and ':capacitor-signals' or ':operator-signals')
 local v=redis.call('HMGET',signalKey,'http','missing','latestReplyStarted','confirmed')
 local f=redis.call('HMGET',base..':fuse','trip','last','ack','reply')
+local fuseFailures=0
+if tuning and tuning.controller=='capacitor' and tuning.capacitorFuseWindowSeconds and not f[1] then
+  local cutoff=now-tuning.capacitorFuseWindowSeconds*1000
+  fuseFailures=redis.call('ZCOUNT',base..':fuse:faults','('..cutoff,'+inf')
+end
 return {raw,cjson.encode({now=now,demand=redis.call('ZCARD',base..':operator-demand'),
 waiting=redis.call('ZCARD',base..':operator-queued'),http=tonumber(v[1]) or 0,
 missing=tonumber(v[2]) or 0,latestReplyStarted=tonumber(v[3]) or 0,confirmed=tonumber(v[4]) or 0,
-trip=f[1] or nil,last=tonumber(f[2]),ack=f[3]=='1',reply=f[4]=='1'})}`;
+fuseFailures=fuseFailures,trip=f[1] or nil,last=tonumber(f[2]),ack=f[3]=='1',reply=f[4]=='1'})}`;

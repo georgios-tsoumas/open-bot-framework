@@ -85,9 +85,19 @@ integration('durable advanced settings', () => {
         await expect(service.save(bot.id, 0, { capacitorFilterSeconds: 0 }, true)).rejects.toMatchObject({
             status: 400
         });
-        const overrides = { enabled: true, controller: 'capacitor', capacitorResistanceSeconds: 7 };
+        const overrides = {
+            enabled: true,
+            controller: 'capacitor',
+            capacitorResistanceSeconds: 7,
+            capacitorFuseThreshold: 0,
+            capacitorFuseWindowSeconds: 15
+        };
         await service.save(bot.id, 0, overrides, true);
         const current = await service.read(bot.id);
+        expect(current.fields).toMatchObject({
+            capacitorFuseThreshold: { default: 20 },
+            capacitorFuseWindowSeconds: { default: 10 }
+        });
         expect(current.effective).toMatchObject(overrides);
         expect(current.history[0].overrides).toEqual(overrides);
         const worker = new AdaptiveDelivery(redis, new ConfigService(), prefix);

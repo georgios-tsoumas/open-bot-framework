@@ -65,6 +65,14 @@ export function AdvancedAdaptiveSettings({ botId }: { botId: string }) {
         mode === 'fixed'
             ? key === 'fixedRate'
             : key !== 'fixedRate' && (!key.startsWith('capacitor') || mode === 'capacitor');
+    const fuseThreshold = Number(draft.capacitorFuseThreshold);
+    const fuseWindow = Number(draft.capacitorFuseWindowSeconds);
+    const validFuse = (key: string, value: number) => {
+        const field = data?.fields[key];
+        return field && Number.isSafeInteger(value) && value >= field.min && value <= field.max;
+    };
+    const fuseValid =
+        validFuse('capacitorFuseThreshold', fuseThreshold) && validFuse('capacitorFuseWindowSeconds', fuseWindow);
     async function save() {
         if (!data) return;
         setBusy(true);
@@ -184,11 +192,17 @@ export function AdvancedAdaptiveSettings({ botId }: { botId: string }) {
                                     {mode === 'fixed'
                                         ? 'All workers share this rate. Endpoint caps, retry cooldowns and conversation ordering still apply.'
                                         : mode === 'capacitor'
-                                          ? 'Smooths demand with an RC filter. The limiter controls recovery and the fuse cuts admission to the minimum on a 502, reset or full POST timeout.'
+                                          ? 'Smooths demand with an RC filter. The slow-blow fuse cuts admission to the minimum when failures exceed the threshold within the rolling window. The limiter can reduce throughput sooner.'
                                           : mode === 'operator'
                                             ? 'The 2.2.1 controller raises throughput in small steps and backs off on transport failures and missing replies.'
                                             : 'Adjusts throughput from completed work and failures.'}
                                 </p>
+                                {mode === 'capacitor' && fuseValid && (
+                                    <p className="text-xs font-medium">
+                                        Fuse trips on failure #{fuseThreshold + 1} within {fuseWindow} s across all
+                                        workers for this bot.
+                                    </p>
+                                )}
                                 {[
                                     ...new Set(
                                         Object.entries(data.fields)
@@ -220,7 +234,7 @@ export function AdvancedAdaptiveSettings({ botId }: { botId: string }) {
                                                             type="number"
                                                             min={f.min}
                                                             max={f.max}
-                                                            step="any"
+                                                            step={key.startsWith('capacitorFuse') ? 1 : 'any'}
                                                             value={
                                                                 Number.isFinite(draft[key]) ? Number(draft[key]) : ''
                                                             }
@@ -275,6 +289,7 @@ export function AdvancedAdaptiveSettings({ botId }: { botId: string }) {
                                         className="px-4 py-2 rounded-lg bg-primary-600 text-white text-sm disabled:opacity-50"
                                         disabled={
                                             !acknowledged ||
+                                            (!!data.fields.capacitorFuseThreshold && !fuseValid) ||
                                             !changes.length ||
                                             Object.values(draft).some(v => typeof v === 'number' && !Number.isFinite(v))
                                         }

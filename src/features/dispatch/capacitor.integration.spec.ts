@@ -42,13 +42,13 @@ integration('shared Capacitor fuse', () => {
         }
         throw new Error('test admission timed out');
     }
-    async function outcome(permit: FusePermit, trip: boolean) {
+    async function outcome(permit: FusePermit, trip: boolean, client = redis) {
         const id = prefix + ':' + randomUUID(),
             owner = randomUUID();
         await redis.mset(id, 'started', id + ':owner', owner);
         const send = () =>
             RedisCommands.recordAttemptOutcome.execute(
-                redis,
+                client,
                 id,
                 id + ':retry',
                 id + ':owner',
@@ -59,7 +59,9 @@ integration('shared Capacitor fuse', () => {
                 owner,
                 permit.base!,
                 permit.generation!,
-                trip ? '1' : '0'
+                trip ? '1' : '0',
+                permit.threshold!,
+                permit.windowMs!
             );
         expect(await send()).toBe(1);
         return send;
@@ -117,7 +119,61 @@ integration('shared Capacitor fuse', () => {
         await admit(worker(), item());
         expect(await load()).toMatchObject({ rate: saved.rate, capacitor: saved.capacitor });
     });
-    it('clamps the next permit globally before a tick and cannot unlock on old ACKs or replies', async () => {
+    it('shares a rolling count across workers, tolerates 20 failures and trips on the 21st', async () => {
+        const first = await admit(a, item()),
+            second = await admit(b, item());
+        const key = first.base + ':fuse';
+        expect(first).toMatchObject({ threshold: 20, windowMs: 10000 });
+        const repeat = await outcome(first, true);
+        await repeat();
+        expect(await redis.zcard(key + ':faults')).toBe(1);
+        // Distinct receipts can arrive concurrently and within the same millisecond.
+        await Promise.all(
+            Array.from({ length: 19 }, (_, i) => (i % 2 ? outcome(first, true) : outcome(second, true, peer)))
+        );
+        expect(await redis.zcard(key + ':faults')).toBe(20);
+        expect(await redis.exists(key)).toBe(0);
+        const isolated = await admit(a, item('other'));
+        await outcome(isolated, true);
+        expect(await redis.exists(key)).toBe(0);
+        await a.tick();
+        expect(a.snapshot().some(s => s.capacitor?.fuseFailures === 20)).toBe(true);
+        await outcome(second, true, peer);
+        expect(await redis.hget(key, 'trip')).toBeTruthy();
+        expect(await redis.exists(key + ':faults')).toBe(0);
+        expect(await redis.exists(isolated.base + ':fuse')).toBe(0);
+        const last = await redis.hget(key, 'last');
+        await sleep(5);
+        await outcome(first, true);
+        expect(Number(await redis.hget(key, 'last'))).toBeGreaterThan(Number(last));
+    });
+    it('ages individual failures out of a custom rolling window and expires idle counters', async () => {
+        const data = item(),
+            base = a.key(data),
+            key = base + ':fuse';
+        await redis.set(
+            base + ':settings',
+            JSON.stringify({ revision: 1, overrides: { capacitorFuseThreshold: 2, capacitorFuseWindowSeconds: 1 } })
+        );
+        const permit = await admit(a, data);
+        expect(permit).toMatchObject({ threshold: 2, windowMs: 1000 });
+        await outcome(permit, true);
+        await outcome(permit, true);
+        const [oldest] = await redis.zrange(key + ':faults', 0, 0);
+        await redis.zincrby(key + ':faults', -1000, oldest);
+        await outcome(permit, true);
+        expect(await redis.exists(key)).toBe(0);
+        expect(await redis.zcard(key + ':faults')).toBe(2);
+        await sleep(1050);
+        expect(await redis.exists(key + ':faults')).toBe(0);
+        await outcome(permit, true);
+        expect(await redis.exists(key)).toBe(0);
+    });
+    it('with zero tolerance clamps the next permit globally and cannot unlock on old ACKs or replies', async () => {
+        await redis.set(
+            a.key(item()) + ':settings',
+            JSON.stringify({ revision: 1, overrides: { capacitorFuseThreshold: 0 } })
+        );
         const before = item(),
             failed = item(),
             next = item(),

@@ -98,6 +98,10 @@ export function connectionSample(
         capacitorLimit: model.tuning?.controller === 'capacitor' ? (model.capacitor?.guard?.limit ?? null) : null,
         capacitorFiltered: model.tuning?.controller === 'capacitor' ? (model.capacitor?.filtered ?? null) : null,
         fuseActive: model.tuning?.controller === 'capacitor' && !!model.capacitor?.trip,
+        fuseFailures: model.tuning?.controller === 'capacitor' ? (model.capacitor?.fuseFailures ?? null) : null,
+        fuseThreshold: model.tuning?.controller === 'capacitor' ? (model.tuning.capacitorFuseThreshold ?? null) : null,
+        fuseWindowSeconds:
+            model.tuning?.controller === 'capacitor' ? (model.tuning.capacitorFuseWindowSeconds ?? null) : null,
         demand: operator?.demand ?? null,
         redZone: operator?.redZone ?? null,
         healthyAverage: operator?.knownSafeRate ?? e?.healthyRate ?? null,

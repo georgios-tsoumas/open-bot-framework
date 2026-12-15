@@ -11,6 +11,7 @@ export interface CapacitorSignals {
     missing: number;
     latestReplyStarted: number;
     confirmed: number;
+    fuseFailures?: number;
     trip?: string;
     last?: number;
     ack?: boolean;
@@ -21,6 +22,7 @@ export interface CapacitorMemory {
     guard: Guard | null;
     history: number[];
     confirmed: number;
+    fuseFailures?: number;
     trip?: string;
 }
 type Reading = {
@@ -212,6 +214,7 @@ export function advanceCapacitor(model: AdaptiveModel, signal: CapacitorSignals)
         guard: g,
         history,
         confirmed: signal.confirmed,
+        fuseFailures: signal.fuseFailures ?? 0,
         trip: reset ? undefined : signal.trip
     };
     model.operator = op;

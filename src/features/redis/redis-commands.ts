@@ -130,7 +130,9 @@ export class RedisCommands {
             owner: string,
             base: string,
             generation: string,
-            trip: string
+            fuseFailure: string,
+            threshold: number,
+            windowMs: number
         ],
         number
     >('recordAttemptOutcome', 3, delivery.recordAttemptOutcome);
