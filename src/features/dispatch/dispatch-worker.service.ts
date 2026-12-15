@@ -1,6 +1,6 @@
 import { AdmissionWakeups } from './admission-wakeups';
 import type { FusePermit } from './adaptive-delivery';
-import { isOperatorTransportFailure, tripsFuse } from './operator-signals';
+import { isOperatorTransportFailure, countsTowardFuse } from './operator-signals';
 import { RedisCommands } from '../redis/redis-commands';
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { Consumer, EachBatchPayload } from 'kafkajs';
@@ -492,7 +492,7 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                 let retryAfter: unknown;
                 let queueBudgetTimeout = false;
                 let transportFailure = false;
-                let trip = false;
+                let fuseFailure = false;
                 const httpTimeout = Math.max(1, Math.min(timeout, deadline - Date.now()));
                 this.accountHttp();
                 this.activeBotRequests++;
@@ -517,9 +517,9 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                         httpTimeout,
                         positiveInteger(this.dispatch.config, 'BOT_HTTP_TIMEOUT_MS', 5000)
                     );
-                    trip =
+                    fuseFailure =
                         !!permit.base &&
-                        tripsFuse(
+                        countsTowardFuse(
                             error,
                             httpTimeout,
                             positiveInteger(this.dispatch.config, 'BOT_HTTP_TIMEOUT_MS', 5000)
@@ -556,7 +556,9 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                             owner,
                             permit.base ?? '',
                             permit.generation ?? '',
-                            trip ? '1' : '0'
+                            fuseFailure ? '1' : '0',
+                            permit.threshold ?? 0,
+                            permit.windowMs ?? 0
                         );
                         if (!stored) throw new Error('Dispatch conversation ownership lost');
                         break;

@@ -98,6 +98,8 @@ export class AdaptiveSettingsService implements OnModuleInit, OnModuleDestroy {
                 ? Object.fromEntries(
                       Object.entries(tuningFields).filter(([key]) =>
                           [
+                              'capacitorFuseThreshold',
+                              'capacitorFuseWindowSeconds',
                               'capacitorFilterSeconds',
                               'capacitorResistanceSeconds',
                               'capacitorReleaseSeconds',

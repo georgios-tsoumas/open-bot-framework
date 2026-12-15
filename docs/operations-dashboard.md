@@ -20,7 +20,7 @@ you know what you are doing.** Changes require reviewing the before/after values
 acknowledging the warning, and choosing **Save and apply**. Merely opening the
 panel or loading defaults/history does not change traffic.
 
-Choose **Fixed**, **Adaptive – Empirical** (the 2.2.1 operator) or **[Adaptive – Capacitor](capacitor-worker.md)**. The selected mode appears beside the bot name. Capacitor adds live controls for RC time constant, queue resistance, limiter release and headroom. The controller card shows the latest sampled filter output, limiter level and fuse state.
+Choose **Fixed**, **Adaptive – Empirical** (the 2.2.1 operator) or **[Adaptive – Capacitor](capacitor-worker.md)**. The selected mode appears beside the bot name. Capacitor adds live controls for RC time constant, queue resistance, limiter release, headroom and the slow-blow fuse threshold and window. The default trips on the 21st qualifying failure in a rolling 10 seconds. The controller card shows the latest sampled filter output, limiter level and fuse state.
 
 Available controls depend on the strategy. They include fixed sending rate, minimum and cold-start allowances,
 pending-reply limits and deadlines, failure backoff and fallback, growth holds,

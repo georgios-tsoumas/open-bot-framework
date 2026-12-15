@@ -2,15 +2,15 @@ import { initialOperator } from './operator-policy';
 import { initialModel, AdaptiveModel } from './adaptive-policy';
 import { advanceCapacitor, CapacitorSignals } from './capacitor-policy';
 import { tuningDefaults } from './adaptive-tuning';
-import { tripsFuse } from './operator-signals';
+import { countsTowardFuse } from './operator-signals';
 
-it.each([502, 500, 504, 429, 503])('only HTTP 502 blows the fuse for %i', status => {
-    expect(tripsFuse({ isAxiosError: true, response: { status } }, 5000, 5000)).toBe(status === 502);
+it.each([502, 500, 504, 429, 503])('only HTTP 502 counts toward the fuse for %i', status => {
+    expect(countsTowardFuse({ isAxiosError: true, response: { status } }, 5000, 5000)).toBe(status === 502);
 });
-it.each(['ECONNRESET', 'ETIMEDOUT', 'ECONNABORTED'])('trips for %s but excludes local deadline truncation', code => {
+it.each(['ECONNRESET', 'ETIMEDOUT', 'ECONNABORTED'])('counts %s but excludes local deadline truncation', code => {
     const error = { isAxiosError: true, code };
-    expect(tripsFuse(error, 5000, 5000)).toBe(true);
-    expect(tripsFuse(error, 5, 5000)).toBe(code === 'ECONNRESET');
+    expect(countsTowardFuse(error, 5000, 5000)).toBe(true);
+    expect(countsTowardFuse(error, 5, 5000)).toBe(code === 'ECONNRESET');
 });
 const model = (): AdaptiveModel => ({
     ...initialModel(50, 10),

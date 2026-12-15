@@ -303,7 +303,7 @@ integration('v2 Kafka dispatch with real Redis receipts', () => {
             expect((await dispatch.status(item.activity.id!))?.state).toBe('acknowledged');
     });
 
-    it('shares a Capacitor trip from a real bot 502 and still retries in conversation order', async () => {
+    it.each([20, 1])('counts two bot 502s on one job with fuse tolerance %i and keeps retry order', async threshold => {
         const controller = new AdaptiveDelivery(
             redis,
             new ConfigService({ BOT_ADAPTIVE_STRATEGY: 'capacitor', BOT_ADAPTIVE_ENABLED: true }),
@@ -313,12 +313,22 @@ integration('v2 Kafka dispatch with real Redis receipts', () => {
         await startWorker();
         const first = data('1', 'fused'),
             second = data('2', 'fused');
-        responses.set(first.activity.id!, [{ status: 502 }, { status: 200 }]);
+        const key = controller.key(first) + ':fuse';
+        if (threshold !== 20)
+            await redis.set(
+                controller.key(first) + ':settings',
+                JSON.stringify({ revision: 1, overrides: { capacitorFuseThreshold: threshold } })
+            );
+        responses.set(first.activity.id!, [{ status: 502 }, { status: 502 }, { status: 200 }]);
         await dispatch.enqueue(first);
         await dispatch.enqueue(second);
         await wait(async () => (await dispatch.status(second.activity.id!))?.state === 'acknowledged');
-        expect(received).toEqual([first.activity.id, first.activity.id, second.activity.id]);
-        const key = controller.key(first) + ':fuse';
+        expect(received).toEqual([first.activity.id, first.activity.id, first.activity.id, second.activity.id]);
+        if (threshold === 20) {
+            expect(await redis.exists(key)).toBe(0);
+            expect(await redis.zcard(key + ':faults')).toBe(2);
+            return;
+        }
         expect(await redis.hget(key, 'trip')).toBeTruthy();
         expect(await redis.hget(key, 'ack')).toBe('1');
         expect(await redis.hget(key, 'reply')).toBeNull();

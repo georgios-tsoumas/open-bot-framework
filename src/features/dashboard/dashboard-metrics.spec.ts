@@ -1,3 +1,4 @@
+import { tuningDefaults } from '../dispatch/adaptive-tuning';
 import { initialOperator } from '../dispatch/operator-policy';
 import { connectionSample, fleetSample, podSample, PodSample } from './dashboard-metrics';
 import { initialModel } from '../dispatch/adaptive-policy';
@@ -129,6 +130,17 @@ describe('operations metric semantics', () => {
         expect(point.controllerAt).toBe(24000);
         expect(point.meanMs).toBeNull();
     });
+});
+
+it('reports sampled fuse pressure separately from the active latch', () => {
+    const model = {
+        ...initialModel(36),
+        operator: initialOperator(36),
+        tuning: { ...tuningDefaults(), enabled: true, controller: 'capacitor' as const },
+        capacitor: { filtered: 36, guard: null, confirmed: 10, history: [], fuseFailures: 20 }
+    };
+    const point = connectionSample(model, [], 300, 24, 2000, true, Date.now());
+    expect(point).toMatchObject({ fuseActive: false, fuseFailures: 20, fuseThreshold: 20, fuseWindowSeconds: 10 });
 });
 
 it('shows full operator queued demand rather than only workers currently polling admission', () => {

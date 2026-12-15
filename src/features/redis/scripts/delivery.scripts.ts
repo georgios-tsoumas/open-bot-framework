@@ -18,8 +18,24 @@ if ARGV[6] and ARGV[6]~='' and redis.call('GET',KEYS[1])=='started' then
   if ARGV[8]=='1' then
     local t=redis.call('TIME')
     local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000)
-    redis.call('HSETNX',fuse,'trip',ARGV[5]..':'..t[1]..':'..t[2])
-    redis.call('HSET',fuse,'last',now)
+    if redis.call('HEXISTS',fuse,'trip')==1 then
+      -- A new fault during protection restarts the existing clean period.
+      redis.call('HSET',fuse,'last',now)
+    else
+      -- Share one rolling (now - window, now] across the bot's workers.
+      -- The attempt number separates failed retries of the same job.
+      local faults=fuse..':faults'
+      local window=tonumber(ARGV[10])
+      local member=KEYS[1]..':'..(redis.call('HGET',KEYS[2],'attempts') or '1')
+      redis.call('ZREMRANGEBYSCORE',faults,'-inf',now-window)
+      redis.call('ZADD',faults,now,member)
+      if redis.call('ZCARD',faults)>tonumber(ARGV[9]) then
+        redis.call('HSET',fuse,'trip',ARGV[5]..':'..t[1]..':'..t[2],'last',now)
+        redis.call('DEL',faults)
+      else
+        redis.call('PEXPIRE',faults,window)
+      end
+    end
   elseif ARGV[4]=='acknowledged' and ARGV[7]~='' and redis.call('HGET',fuse,'trip')==ARGV[7] then
     redis.call('HSET',fuse,'ack',1)
   end

@@ -1,10 +1,10 @@
-# Adaptive – Capacitor in 2.3.0
+# Adaptive – Capacitor in 2.3.1
 
 Open **Operations → Advanced throughput settings** for the selected bot. Choose **Adaptive – Capacitor**, review the changes, acknowledge them and save. Operations shows the configured mode beside the bot name and the sampled RC filter, limiter and fuse under **Controller state**.
 
 Existing adaptive connections stay on **Adaptive – Empirical** by default. Fixed rates remain in effect. Switching controllers preserves separate learned rates and safety state until model expiry. Pending replies keep their original deadlines and count toward their original controller’s signals. Conversation order, retry budgets and endpoint cooldowns remain shared. Fixed and Empirical do not enforce the Capacitor fuse.
 
-All roles should run 2.3.0 before saving new settings. No additional database migration or Redis connection is required. For a binary rollback to 2.2.1, restore deployment defaults for connections with 2.3.0 overrides and reapply compatible overrides before downgrading. Older workers cannot validate the new keys.
+Wait until all roles run 2.3.1 before saving the slow-blow fuse settings. Before downgrading to 2.3.0, restore both fuse fields to their defaults and save to remove the new override keys. No additional database migration or Redis connection is required. For a binary rollback to 2.2.1, restore deployment defaults for connections with 2.3.0 overrides and reapply compatible overrides before downgrading. Older workers cannot validate the new keys.
 
 To make Capacitor the deployment default, set the same values across all roles sharing a dispatch prefix.
 
@@ -19,6 +19,8 @@ Per-connection overrides take precedence. With the default strategy of `operator
 
 | Control | Default | Effect |
 | --- | --- | --- |
+| Slow-blow fuse threshold | 20 failures | Tolerate this many qualifying failed attempts. Set 0 for immediate protection. |
+| Slow-blow fuse window | 10 s | Count qualifying failed attempts in this rolling window. |
 | RC time constant | 3.926 s (rounded) | Smooths both increases and decreases in demand. |
 | Queue resistance | 5 s | Divides waiting work by this duration to sustain sends during a dip. |
 | Limiter release | 10 s | Sets the exponential return toward the recovery target. |
@@ -36,11 +38,15 @@ With a queue, the Redis token bucket retains up to 5 ms of excess time, capped a
 
 ## Transport fuse
 
-A bot POST returning 502, a connection reset or a full POST timeout trips a shared latch in the first atomic Redis write that saves the attempt outcome. Local timeouts shortened by the dispatch deadline do not trip it. Other transport failures can still affect the ordinary operator. Missing actual replies still trigger the slower emergency policy.
+The default slow-blow fuse tolerates 20 qualifying failed POST attempts in a rolling 10 seconds. The 21st trips it immediately. Set the threshold to 0 for the original first-failure behavior. The threshold accepts 0–10,000 failures and the window accepts 1–300 whole seconds. Settings apply to newly admitted POST attempts. Upgrade all workers before saving new overrides.
+
+HTTP 502, a connection reset and a full POST timeout all count toward the same connection-wide total. A failed retry counts as another attempt. Repeating the same Redis receipt write counts only once. Successful retries do not erase earlier faults. Redis time determines the window. Failures exactly one window old drop out. Operations displays the sampled count and the number that trips the fuse.
+
+HTTP 429 and 500, timeouts shortened by the dispatch deadline and missed bot replies do not increment the fuse. The limiter and ordinary emergency policy still respond to terminal transport failures and missed replies independently. A higher threshold delays protection during a real outage, particularly at low request rates.
 
 The next adaptive permit, including a retry, must respect the configured minimum across the whole connection. At 10/s it requires at least 100 ms since the previous permit. A trip does not retract permits already granted. The latch uses the same connection and endpoint identity as admission. It persists across worker restarts and idle periods. A new qualifying failure renews the clean window.
 
-Release requires ten clean seconds, an HTTP acknowledgment and a correlated actual reply from work admitted during the trip. The evidence can come from different activities in the same generation. Replies from retries remain ambiguous and cannot unlock the fuse. The model update and reset check the generation and last failure atomically. The controller resumes the limiter's gradual release toward sustained successful throughput. The default 120 s protection period and the 10/s minimum remain in force.
+The counter clears on a trip. Each qualifying failure while tripped restarts the clean period. Release requires ten clean seconds, an HTTP acknowledgment and a correlated actual reply from work admitted during the trip. The evidence can come from different activities in the same generation. Replies from retries remain ambiguous and cannot unlock the fuse. The model update and reset check the generation and last failure atomically. The controller resumes the limiter's gradual release toward sustained successful throughput. The default 120 s protection period and the 10/s minimum remain in force.
 
 ## Observability and tests
 

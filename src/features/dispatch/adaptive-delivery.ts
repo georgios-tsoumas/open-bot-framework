@@ -21,6 +21,8 @@ const integer = (config: ConfigService, name: string, fallback: number, min: num
 export interface FusePermit {
     base?: string;
     generation?: string;
+    threshold?: number;
+    windowMs?: number;
 }
 export interface AdaptiveDispatch {
     botConnectionId?: string;
@@ -268,6 +270,8 @@ export class AdaptiveDelivery {
             if (permit) {
                 permit.base = base;
                 permit.generation = result[1];
+                permit.threshold = tuning.capacitorFuseThreshold;
+                permit.windowMs = tuning.capacitorFuseWindowSeconds * 1000;
             }
             return result[0];
         }
@@ -505,6 +509,9 @@ export class AdaptiveDelivery {
                 m.tuning?.enabled && m.tuning.controller === 'capacitor' && m.capacitor
                     ? {
                           fused: !!m.capacitor.trip,
+                          fuseFailures: m.capacitor.fuseFailures,
+                          fuseThreshold: m.tuning.capacitorFuseThreshold,
+                          fuseWindowSeconds: m.tuning.capacitorFuseWindowSeconds,
                           filtered: m.capacitor.filtered,
                           limit: m.capacitor.guard?.limit,
                           stage: m.reason

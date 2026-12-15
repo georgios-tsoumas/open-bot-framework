@@ -361,6 +361,19 @@ export function OperationsPage() {
                                         <dt className="text-content-muted">Transport fuse</dt>
                                         <dd className="font-mono">{conn?.fuseActive ? 'Tripped' : 'Ready'}</dd>
                                     </div>
+                                    {!conn?.fuseActive &&
+                                        conn?.fuseFailures != null &&
+                                        conn?.fuseWindowSeconds != null &&
+                                        conn?.fuseThreshold != null && (
+                                            <div className="flex justify-between gap-2">
+                                                <dt className="text-content-muted">
+                                                    Fuse failures ({conn.fuseWindowSeconds} s)
+                                                </dt>
+                                                <dd className="font-mono">
+                                                    {conn.fuseFailures} / {Number(conn.fuseThreshold) + 1}
+                                                </dd>
+                                            </div>
+                                        )}
                                 </>
                             ) : (
                                 <>

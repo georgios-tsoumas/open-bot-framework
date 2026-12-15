@@ -10,6 +10,24 @@ const field = (label: string, value: number, min: number, max: number, unit: str
     help
 });
 export const tuningFields = {
+    capacitorFuseThreshold: field(
+        'Slow-blow fuse threshold',
+        20,
+        0,
+        10000,
+        'failures',
+        'Capacitor',
+        'Number of qualifying POST failures tolerated across all workers. The next failure trips the fuse. Set 0 to trip on the first failure.'
+    ),
+    capacitorFuseWindowSeconds: field(
+        'Slow-blow fuse window',
+        10,
+        1,
+        300,
+        's',
+        'Capacitor',
+        'Rolling window for 502s, connection resets and full POST timeouts. Each failed retry counts. Recovery still requires 10 clean seconds, an ACK and a correlated reply.'
+    ),
     capacitorFilterSeconds: field(
         'RC time constant',
         3.926084794923841,
@@ -437,7 +455,8 @@ export function validateTuning(value: unknown, defaults: AdaptiveTuning): Partia
             if (typeof input !== 'number' || !Number.isFinite(input) || input < spec.min || input > spec.max)
                 throw new Error(`${spec.label} must be between ${spec.min} and ${spec.max}`);
             if (
-                ['ms', 'windows', 'cohorts', 'requests', 'replies', 'msg/s'].includes(spec.unit) &&
+                (key === 'capacitorFuseWindowSeconds' ||
+                    ['ms', 'windows', 'cohorts', 'requests', 'replies', 'msg/s', 'failures'].includes(spec.unit)) &&
                 !Number.isSafeInteger(input)
             )
                 throw new Error(`${spec.label} must be a whole number`);
