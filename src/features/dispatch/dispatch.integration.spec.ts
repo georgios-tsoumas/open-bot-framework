@@ -303,10 +303,82 @@ integration('v2 Kafka dispatch with real Redis receipts', () => {
             expect((await dispatch.status(item.activity.id!))?.state).toBe('acknowledged');
     });
 
+    it.each(['operator', 'capacitor'])('uses POST evidence with an empty reply list under %s', async strategy => {
+        const controller = new AdaptiveDelivery(
+            redis,
+            new ConfigService({
+                BOT_ADAPTIVE_STRATEGY: strategy,
+                BOT_ADAPTIVE_ENABLED: true,
+                BOT_ADAPTIVE_REPLY_TIMEOUT_MS: 300
+            }),
+            dispatch.prefix
+        );
+        Object.assign(dispatch, { adaptive: controller });
+        await startWorker();
+        const msg = data('1', 'optional'),
+            event = data('2', 'optional');
+        event.activity.type = 'event';
+        await dispatch.enqueue(msg);
+        await dispatch.enqueue(event);
+        await wait(async () => (await dispatch.status(event.activity.id!))?.state === 'acknowledged');
+        const base = controller.key(msg);
+        expect(await redis.zcard(base + ':pending')).toBe(0);
+        await controller.observe(msg.conversationId, 'v2:' + Date.now() + '-0', msg.activity.id);
+        await new Promise(resolve => setTimeout(resolve, 400));
+        await controller.tick();
+        expect(await redis.hmget(base + ':' + strategy + '-signals', 'acked', 'missing', 'confirmed')).toEqual([
+            '2',
+            null,
+            null
+        ]);
+        expect(await redis.exists(controller.request(msg), controller.request(event))).toBe(0);
+        expect(received).toEqual([msg.activity.id, event.activity.id]);
+    });
+    it('retries a silent Web Chat reaction in order, counts its 502, and waits only for the message', async () => {
+        const controller = new AdaptiveDelivery(
+            redis,
+            new ConfigService({
+                BOT_ADAPTIVE_STRATEGY: 'capacitor',
+                BOT_ADAPTIVE_REQUIRED_ACTIVITY_TYPES: 'message',
+                BOT_ADAPTIVE_ENABLED: true,
+                BOT_ADAPTIVE_REPLY_TIMEOUT_MS: 1000
+            }),
+            dispatch.prefix
+        );
+        Object.assign(dispatch, { adaptive: controller });
+        await startWorker();
+        const reaction = data('1', 'reaction'),
+            message = data('2', 'reaction');
+        reaction.activity = {
+            ...reaction.activity,
+            type: 'event',
+            name: 'webchat/reaction',
+            value: { tags: ['positive'] }
+        };
+        responses.set(reaction.activity.id!, [{ status: 502 }, { status: 200 }]);
+        await dispatch.enqueue(reaction);
+        await dispatch.enqueue(message);
+        await wait(async () => (await dispatch.status(message.activity.id!))?.state === 'acknowledged');
+        expect(received).toEqual([reaction.activity.id, reaction.activity.id, message.activity.id]);
+        expect((await dispatch.status(reaction.activity.id!))?.state).toBe('acknowledged');
+        const base = controller.key(message);
+        expect(await redis.zcard(base + ':fuse:faults')).toBe(1);
+        expect(await redis.zrange(base + ':pending', 0, -1)).toEqual([controller.request(message)]);
+        await controller.observe(message.conversationId, 'v2:' + Date.now() + '-0');
+        await new Promise(resolve => setTimeout(resolve, 1100));
+        await controller.tick();
+        expect(await redis.hmget(base + ':capacitor-signals', 'confirmed', 'missing')).toEqual(['1', null]);
+        expect(await redis.zcard(base + ':pending')).toBe(0);
+    });
+
     it.each([20, 1])('counts two bot 502s on one job with fuse tolerance %i and keeps retry order', async threshold => {
         const controller = new AdaptiveDelivery(
             redis,
-            new ConfigService({ BOT_ADAPTIVE_STRATEGY: 'capacitor', BOT_ADAPTIVE_ENABLED: true }),
+            new ConfigService({
+                BOT_ADAPTIVE_STRATEGY: 'capacitor',
+                BOT_ADAPTIVE_REQUIRED_ACTIVITY_TYPES: 'message',
+                BOT_ADAPTIVE_ENABLED: true
+            }),
             dispatch.prefix
         );
         Object.assign(dispatch, { adaptive: controller });
@@ -558,6 +630,7 @@ integration('v2 Kafka dispatch with real Redis receipts', () => {
         const controller = new AdaptiveDelivery(
             redis,
             new ConfigService({
+                BOT_ADAPTIVE_REQUIRED_ACTIVITY_TYPES: 'message',
                 BOT_ADAPTIVE_ENABLED: 'true',
                 BOT_ADAPTIVE_WINDOW_MS: '100',
                 BOT_ADAPTIVE_REPLY_TIMEOUT_MS: '3000'

@@ -1,4 +1,5 @@
 import { BadRequestException, ForbiddenException, UnauthorizedException } from '@nestjs/common';
+import type { DispatchService } from '../dispatch/dispatch.service';
 import { BotDeliveryException } from '../dispatch/bot-delivery.exception';
 import { ConfigService } from '@nestjs/config';
 import { HttpService } from '@nestjs/axios';
@@ -151,6 +152,33 @@ describe('DirectlineConversationService', () => {
 
     describe('replyToActivity', () => {
         const botToken = 'Bearer bot-token';
+
+        it('observes replies for per-bot adaptive overrides when the deployment default is Fixed', async () => {
+            const observe = jest.fn().mockResolvedValue(undefined);
+            const dispatch = { adaptive: { enabled: false, liveSettingsEnabled: true, observe } };
+            const perBot = new DirectlineConversationService(
+                configService,
+                authorizationService as unknown as AuthorizationService,
+                openBotService as unknown as OpenBotService,
+                http as unknown as HttpService,
+                publisher as unknown as ConversationPublisher,
+                tokenService,
+                {} as StorageService,
+                atomic as unknown as AtomicOperationsService,
+                new DummyResponseService(),
+                dispatch as unknown as DispatchService
+            );
+            publisher.publish.mockResolvedValueOnce('v2:1000-1');
+            await perBot.replyToActivity(
+                'conv1',
+                { type: 'message', text: 'Hi' } as Activity,
+                botToken,
+                'conv1|0000041'
+            );
+            await perBot.replyToActivity('conv1', { type: 'typing' } as Activity, botToken);
+            expect(observe).toHaveBeenCalledTimes(1);
+            expect(observe).toHaveBeenCalledWith('conv1', 'v2:1000-1', 'conv1|0000041');
+        });
 
         it('publishes a bot reply whose seq matches the id suffix', async () => {
             atomic.incr.mockResolvedValueOnce(42);

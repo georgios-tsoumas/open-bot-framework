@@ -109,6 +109,7 @@ export function connectionSample(
         recentReplyMs: e?.recentMs ?? null,
         sent: measured ? (totals.sent || 0) / seconds : null,
         completed: measured ? ok / seconds : null,
+        acknowledged: measured ? (totals.acked || 0) / seconds : null,
         failed: measured ? (totals.failed || 0) / seconds : null,
         skipped: measured ? (totals.skipped || 0) / seconds : null,
         meanMs:

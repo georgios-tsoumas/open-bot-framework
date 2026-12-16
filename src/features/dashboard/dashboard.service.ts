@@ -8,6 +8,7 @@ import Redis from 'ioredis';
 import { OpenBot } from '../../entities/openbot.entity';
 import { REDIS_CLIENT } from '../redis/redis.constants';
 import { AdaptiveDelivery } from '../dispatch/adaptive-delivery';
+import { tracksReplies } from '../dispatch/adaptive-tuning';
 import { AdaptiveModel } from '../dispatch/adaptive-policy';
 import { StackHealthService } from '../health/stack-health.service';
 import { DrainStateService } from '../health/drain-state.service';
@@ -156,6 +157,7 @@ export class DashboardService implements OnModuleInit, OnModuleDestroy {
             // Current saved configuration is authoritative even before the first sample,
             // or when historical samples describe a previously selected delivery mode.
             adaptiveEnabled: tuning?.enabled ?? this.adaptive.enabled,
+            replyTracking: tuning ? tracksReplies(tuning) : undefined,
             adaptiveController: this.adaptive.operatorEnabled ? tuning?.controller : this.adaptive.strategy,
             deliveryMode: selected?.useDummyEndpoint
                 ? 'dummy'

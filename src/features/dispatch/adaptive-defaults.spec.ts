@@ -15,7 +15,7 @@ it('enables guarded recovery with only BOT_ADAPTIVE_ENABLED', () => {
     expect(adaptive.minimumRate).toBe(10);
     expect(adaptive.windowMs).toBe(2000);
     expect(adaptive.slowReplyGraceMs).toBe(15000);
-    expect(adaptive.replyTimeoutMs).toBe(30000);
+    expect(adaptive.replyTimeoutMs).toBe(120000);
     expect(adaptive.capacityTtlMs).toBe(300000);
 });
 

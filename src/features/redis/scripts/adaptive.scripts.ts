@@ -12,7 +12,24 @@ end
 `;
 // All terminal outcomes update the cohort once, including missing actual replies.
 const finish = `${adaptiveDecision}
+-- Register tracked activities on send. Untracked activities enter this
+-- cohort only on failure or cancellation. Successful ACKs are separate.
+local function track(marker,denied)
+  local raw=redis.call('GET',marker.cohort)
+  local c=raw and cjson.decode(raw) or {sent=0,done=0,ok=0,failed=0,skipped=0,latencySum=0,allowanceSum=0,demand=0,window=marker.window,windowMs=marker.windowMs}
+  if marker.capacitor then c.capacitor=true end
+  c.sent=c.sent+1; c.allowanceSum=c.allowanceSum+marker.allowance; c.demand=c.demand+denied
+  redis.call('SET',marker.cohort,cjson.encode(c),'PX',marker.ttl)
+  redis.call('ZADD',marker.base..':cohorts',marker.window,marker.cohort)
+  redis.call('PEXPIRE',marker.base..':cohorts',marker.ttl)
+  if marker.generationKey then
+    redis.call('HINCRBY',marker.generationKey,'sent',1)
+    redis.call('HSETNX',marker.generationKey,'started',marker.started)
+    redis.call('PEXPIRE',marker.generationKey,marker.signalTtl)
+  end
+end
 local function finish(marker,key,outcome,latency)
+  if marker.optional then track(marker,marker.denied) end
   local signalOutcome=outcome
   if outcome=='transport' or outcome=='application' then outcome='failed' end
   if marker.operator then
@@ -86,8 +103,10 @@ local function finish(marker,key,outcome,latency)
       end
     end
   end
-  redis.call('ZREM',marker.base..':pending',key)
-  redis.call('HDEL',marker.correlation,marker.activity)
+  if not marker.optional then
+    redis.call('ZREM',marker.base..':pending',key)
+    redis.call('HDEL',marker.correlation,marker.activity)
+  end
   redis.call('DEL',key)
 end
 `;
@@ -206,23 +225,18 @@ export const reserveAdaptive = `${clock}${finish}${wakeHead}
           local denied=tonumber(redis.call('HGET',KEYS[2],'denied') or '0')
           redis.call('HSET',KEYS[2],'stamp',now,'tokens',tokens-1,'denied',0,'lastPermit',now); redis.call('PEXPIRE',KEYS[2],ARGV[5])
           local epoch=math.floor(now/tonumber(ARGV[3])); local cohort=ARGV[2]..':cohort:'..epoch
+          local optional=ARGV[15]=='optional'
           if ARGV[13]=='true' then
             redis.call('HSETNX',KEYS[2],'ageHistoryStartedAt',now)
             local sk=ARGV[2]..':signal:'..epoch
             redis.call('HINCRBY',sk,'sent',1); redis.call('HINCRBY',sk,'demand',denied)
-            redis.call('HINCRBY',sk,'a'..math.floor((now-epoch*tonumber(ARGV[3]))/250),1)
+            if not optional then redis.call('HINCRBY',sk,'a'..math.floor((now-epoch*tonumber(ARGV[3]))/250),1) end
             redis.call('PEXPIRE',sk,tonumber(ARGV[3])*32)
           end
           if channel then cohort=cohort..':capacitor' end
-          local cr=redis.call('GET',cohort)
-          local c=cr and cjson.decode(cr) or {sent=0,done=0,ok=0,failed=0,skipped=0,latencySum=0,allowanceSum=0,demand=0,window=epoch,windowMs=tonumber(ARGV[3])}
-          if channel then c.capacitor=true end
-          c.sent=c.sent+1; c.allowanceSum=c.allowanceSum+model.rate; c.demand=c.demand+denied
-          redis.call('SET',cohort,cjson.encode(c),'PX',ARGV[5]); redis.call('ZADD',ARGV[2]..':cohorts',epoch,cohort)
-          redis.call('PEXPIRE',ARGV[2]..':cohorts',ARGV[5])
-          local last=redis.call('XREVRANGE',KEYS[5],'+','-','COUNT',1)
+          local last=not optional and redis.call('XREVRANGE',KEYS[5],'+','-','COUNT',1) or {}
           local baseline=(#last>0) and last[1][1] or '0-0'
-          local others=redis.call('HVALS',KEYS[4]); local ambiguous=false
+          local others=optional and {} or redis.call('HVALS',KEYS[4]); local ambiguous=false
           for _,k in ipairs(others) do
             local value=redis.call('GET',k)
             if value then
@@ -240,14 +254,19 @@ export const reserveAdaptive = `${clock}${finish}${wakeHead}
           if marker.guard then
             marker.generationKey=ARGV[2]..':generation:'..marker.generation
             marker.signalTtl=math.max(tonumber(ARGV[3])*32,tonumber(ARGV[4])*2)
-            redis.call('HINCRBY',marker.generationKey,'sent',1)
-            redis.call('HSETNX',marker.generationKey,'started',now)
-            redis.call('PEXPIRE',marker.generationKey,marker.signalTtl)
           end
           if tonumber(ARGV[9])>0 then marker.lossBackoff=tonumber(ARGV[9]) end
-          redis.call('SET',KEYS[3],cjson.encode(marker),'PX',ARGV[5])
-          redis.call('HSET',KEYS[4],ARGV[6],KEYS[3]); redis.call('PEXPIRE',KEYS[4],ARGV[5])
-          redis.call('ZADD',ARGV[2]..':pending',now+tonumber(ARGV[4]),KEYS[3]); redis.call('PEXPIRE',ARGV[2]..':pending',ARGV[5])
+          if optional then
+            -- Keep only delivery state until the POST result. No reply slot,
+            -- conversation correlation, or uncompleted learning cohort.
+            marker.optional=true; marker.denied=denied
+            redis.call('SET',KEYS[3],cjson.encode(marker),'PX',math.max(deadline-now,tonumber(ARGV[4])))
+          else
+            track(marker,denied)
+            redis.call('SET',KEYS[3],cjson.encode(marker),'PX',ARGV[5])
+            redis.call('HSET',KEYS[4],ARGV[6],KEYS[3]); redis.call('PEXPIRE',KEYS[4],ARGV[5])
+            redis.call('ZADD',ARGV[2]..':pending',marker.deadline,KEYS[3]); redis.call('PEXPIRE',ARGV[2]..':pending',ARGV[5])
+          end
           if ARGV[14]=='1' then return {0,fuse or ''} end
           return 0`;
 
@@ -380,16 +399,20 @@ export const commitModel = `${adaptiveDecision}${backupUpgrade}if redis.call('GE
              if ARGV[4] then
                local f=redis.call('HMGET',ARGV[4],'trip','last','ack','reply')
                if (f[1] or '')~=ARGV[5] or (f[2] or '0')~=ARGV[6] then return 0 end
-               if ARGV[7]=='1' then
+               if ARGV[7]=='1' or ARGV[7]=='ack' then
                  local t=redis.call('TIME')
                  local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000)
-                 if not f[1] or not f[3] or not f[4] or now-tonumber(f[2])<10000 then return 0 end
+                 if not f[1] or not f[3] or now-tonumber(f[2])<10000 then return 0 end
+                 if ARGV[7]=='ack' then
+                   local tuning=cjson.decode(ARGV[2]).tuning
+                   if not tuning or #(tuning.requiredReplyTypes or {})>0 or #(tuning.requiredReplyEvents or {})>0 then return 0 end
+                 elseif not f[4] then return 0 end
                end
              end
              backupUpgrade(KEYS[1],ARGV[1],ARGV[2],ARGV[3])
              recordDecision(KEYS[1],ARGV[1],ARGV[2])
              redis.call('SET',KEYS[1],ARGV[2],'PX',ARGV[3])
-             if ARGV[7]=='1' then redis.call('DEL',ARGV[4]) end
+             if ARGV[7]=='1' or ARGV[7]=='ack' then redis.call('DEL',ARGV[4]) end
              return 1`;
 
 /** Read counters and Redis time atomically. The model CAS consumes counters once. */
@@ -400,7 +423,7 @@ redis.call('ZREMRANGEBYSCORE',base..':operator-demand','-inf',now-1000)
 redis.call('ZREMRANGEBYSCORE',base..':operator-queued','-inf',now)
 local tuning=cjson.decode(raw).tuning
 local signalKey=base..((tuning and tuning.controller=='capacitor') and ':capacitor-signals' or ':operator-signals')
-local v=redis.call('HMGET',signalKey,'http','missing','latestReplyStarted','confirmed')
+local v=redis.call('HMGET',signalKey,'http','missing','latestReplyStarted','confirmed','latestAckStarted','acked')
 local f=redis.call('HMGET',base..':fuse','trip','last','ack','reply')
 local fuseFailures=0
 if tuning and tuning.controller=='capacitor' and tuning.capacitorFuseWindowSeconds and not f[1] then
@@ -410,4 +433,5 @@ end
 return {raw,cjson.encode({now=now,demand=redis.call('ZCARD',base..':operator-demand'),
 waiting=redis.call('ZCARD',base..':operator-queued'),http=tonumber(v[1]) or 0,
 missing=tonumber(v[2]) or 0,latestReplyStarted=tonumber(v[3]) or 0,confirmed=tonumber(v[4]) or 0,
+latestAckStarted=tonumber(v[5]) or 0,acked=tonumber(v[6]) or 0,
 fuseFailures=fuseFailures,trip=f[1] or nil,last=tonumber(f[2]),ack=f[3]=='1',reply=f[4]=='1'})}`;

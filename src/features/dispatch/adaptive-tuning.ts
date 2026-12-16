@@ -26,7 +26,7 @@ export const tuningFields = {
         300,
         's',
         'Capacitor',
-        'Rolling window for 502s, connection resets and full POST timeouts. Each failed retry counts. Recovery still requires 10 clean seconds, an ACK and a correlated reply.'
+        'Rolling window for 502s, connection resets and full POST timeouts. Each failed retry counts. Recovery requires 10 clean seconds and a successful POST. With reply tracking enabled it also requires a correlated reply.'
     ),
     capacitorFilterSeconds: field(
         'RC time constant',
@@ -101,13 +101,13 @@ export const tuningFields = {
         'Applies only when creating a new learned model; does not reset existing learning.'
     ),
     replyTimeoutMs: field(
-        'Actual reply deadline',
-        30000,
+        'Reply deadline',
+        120000,
         1000,
         300000,
         'ms',
         'Admission',
-        'Missing correlated replies become failures after this deadline. New admissions only.'
+        'Applies only to activities selected for reply tracking. Changes affect new requests.'
     ),
     maxPending: field(
         'Maximum pending replies',
@@ -419,11 +419,51 @@ export const tuningFields = {
 export type AdaptiveTuning = { [K in keyof typeof tuningFields]: number } & {
     enabled: boolean;
     controller: 'operator' | 'capacitor';
+    requiredReplyTypes: string[];
+    requiredReplyEvents: string[];
 };
+type ReplyList = 'requiredReplyTypes' | 'requiredReplyEvents';
+function replyList(key: ReplyList, input: unknown): string[] {
+    if (!Array.isArray(input) || input.length > 64) throw new Error('Provide at most 64 entries per reply list');
+    const names = new Set<string>();
+    for (const name of input as unknown[]) {
+        if (
+            typeof name !== 'string' ||
+            name.trim() !== name ||
+            !name ||
+            name.length > 128 ||
+            Array.from(name).some(c => c.charCodeAt(0) < 32)
+        )
+            throw new Error('Reply rules must be nonempty names of at most 128 characters without surrounding spaces');
+        if (key === 'requiredReplyTypes' && name === 'typing')
+            throw new Error('Typing indicators cannot require replies');
+        names.add(name);
+    }
+    return [...names];
+}
+export function tracksReplies(tuning: AdaptiveTuning): boolean {
+    return !!(tuning.requiredReplyTypes?.length || tuning.requiredReplyEvents?.length);
+}
+export function requiresReply(tuning: AdaptiveTuning, activity: { type?: string; name?: string }): boolean {
+    return (
+        !!activity.type &&
+        activity.type !== 'typing' &&
+        (tuning.requiredReplyTypes.includes(activity.type) ||
+            (activity.type === 'event' && !!activity.name && tuning.requiredReplyEvents.includes(activity.name)))
+    );
+}
 export type TuningEnvelope = { revision: number; overrides: Partial<AdaptiveTuning> };
 export const tuningDefaults = (config?: ConfigService): AdaptiveTuning =>
     ({
         ...Object.fromEntries(Object.entries(tuningFields).map(([key, spec]) => [key, spec.default])),
+        requiredReplyTypes: replyList(
+            'requiredReplyTypes',
+            String(config?.get('BOT_ADAPTIVE_REQUIRED_ACTIVITY_TYPES') ?? '')
+                .split(',')
+                .map(s => s.trim())
+                .filter(Boolean)
+        ),
+        requiredReplyEvents: [] as string[],
         controller: config?.get('BOT_ADAPTIVE_STRATEGY') === 'capacitor' ? 'capacitor' : 'operator',
         enabled: String(config?.get('BOT_ADAPTIVE_ENABLED') ?? 'false') === 'true',
         minimumRate: Number(config?.get('BOT_ADAPTIVE_MIN_RATE') ?? 10),
@@ -437,14 +477,18 @@ export const tuningDefaults = (config?: ConfigService): AdaptiveTuning =>
         emergencyProtectionMs: Number(
             config?.get('BOT_ADAPTIVE_EMERGENCY_PROTECTION_MS') ?? tuningFields.emergencyProtectionMs.default
         ),
-        replyTimeoutMs: Number(config?.get('BOT_ADAPTIVE_REPLY_TIMEOUT_MS') ?? 30000),
+        replyTimeoutMs: Number(config?.get('BOT_ADAPTIVE_REPLY_TIMEOUT_MS') ?? tuningFields.replyTimeoutMs.default),
         maxPending: Number(config?.get('BOT_ADAPTIVE_MAX_PENDING') ?? 4096)
     }) as AdaptiveTuning;
 
 export function validateTuning(value: unknown, defaults: AdaptiveTuning): Partial<AdaptiveTuning> {
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Settings must be an object');
-    const result: Record<string, number | boolean | string> = {};
+    const result: Record<string, number | boolean | string | string[]> = {};
     for (const [key, input] of Object.entries(value as Record<string, unknown>)) {
+        if (key === 'requiredReplyTypes' || key === 'requiredReplyEvents') {
+            result[key] = replyList(key, input);
+            continue;
+        }
         if (key === 'controller') {
             if (input !== 'operator' && input !== 'capacitor') throw new Error('Invalid adaptive controller');
         } else if (key === 'enabled') {

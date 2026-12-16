@@ -558,7 +558,8 @@ export class DispatchWorkerService implements OnModuleInit, OnModuleDestroy {
                             permit.generation ?? '',
                             fuseFailure ? '1' : '0',
                             permit.threshold ?? 0,
-                            permit.windowMs ?? 0
+                            permit.windowMs ?? 0,
+                            permit.ackRequest ?? ''
                         );
                         if (!stored) throw new Error('Dispatch conversation ownership lost');
                         break;

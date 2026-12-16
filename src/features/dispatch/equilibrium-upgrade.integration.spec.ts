@@ -17,7 +17,12 @@ integration('explicit equilibrium controller upgrade with shared Redis', () => {
         if (keys.length) await redis.del(...keys);
         await Promise.all([redis.quit(), peer.quit()]);
     });
-    const config = () => new ConfigService({ BOT_ADAPTIVE_ENABLED: 'true', BOT_ADAPTIVE_STRATEGY: 'equilibrium' });
+    const config = () =>
+        new ConfigService({
+            BOT_ADAPTIVE_REQUIRED_ACTIVITY_TYPES: 'message',
+            BOT_ADAPTIVE_ENABLED: 'true',
+            BOT_ADAPTIVE_STRATEGY: 'equilibrium'
+        });
     const item = (): AdaptiveDispatch => ({
         botConnectionId: 'one',
         endpoint: 'http://isolated.invalid',
@@ -32,7 +37,11 @@ integration('explicit equilibrium controller upgrade with shared Redis', () => {
             base = a.key(first);
         const legacy = new AdaptiveDelivery(
             redis,
-            new ConfigService({ BOT_ADAPTIVE_ENABLED: 'true', BOT_ADAPTIVE_STRATEGY: 'errors' }),
+            new ConfigService({
+                BOT_ADAPTIVE_REQUIRED_ACTIVITY_TYPES: 'message',
+                BOT_ADAPTIVE_ENABLED: 'true',
+                BOT_ADAPTIVE_STRATEGY: 'errors'
+            }),
             prefix
         );
         expect(await legacy.acquire(first)).toBe(0);
@@ -75,7 +84,11 @@ integration('explicit equilibrium controller upgrade with shared Redis', () => {
             prior = JSON.parse((await redis.get(`${base}:model`))!) as AdaptiveModel;
         const legacy = new AdaptiveDelivery(
             peer,
-            new ConfigService({ BOT_ADAPTIVE_ENABLED: 'true', BOT_ADAPTIVE_STRATEGY: 'errors' }),
+            new ConfigService({
+                BOT_ADAPTIVE_REQUIRED_ACTIVITY_TYPES: 'message',
+                BOT_ADAPTIVE_ENABLED: 'true',
+                BOT_ADAPTIVE_STRATEGY: 'errors'
+            }),
             prefix
         );
         await legacy.acquire(item());

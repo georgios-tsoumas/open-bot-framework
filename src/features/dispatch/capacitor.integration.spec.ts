@@ -12,6 +12,7 @@ integration('shared Capacitor fuse', () => {
     let redis: Redis, peer: Redis, a: AdaptiveDelivery, b: AdaptiveDelivery, prefix: string;
     const config = new ConfigService({
         BOT_ADAPTIVE_STRATEGY: 'capacitor',
+        BOT_ADAPTIVE_REQUIRED_ACTIVITY_TYPES: 'message',
         BOT_ADAPTIVE_ENABLED: true,
         BOT_ADAPTIVE_INITIAL_RATE: 50
     });
@@ -61,7 +62,8 @@ integration('shared Capacitor fuse', () => {
                 permit.generation!,
                 trip ? '1' : '0',
                 permit.threshold!,
-                permit.windowMs!
+                permit.windowMs!,
+                permit.ackRequest ?? ''
             );
         expect(await send()).toBe(1);
         return send;
@@ -75,7 +77,10 @@ integration('shared Capacitor fuse', () => {
         );
     }
     it('switches a single bot live, preserving pending replies and separate controller state across workers', async () => {
-        const deployment = new ConfigService({ BOT_ADAPTIVE_ENABLED: true });
+        const deployment = new ConfigService({
+            BOT_ADAPTIVE_REQUIRED_ACTIVITY_TYPES: 'message',
+            BOT_ADAPTIVE_ENABLED: true
+        });
         const worker = () => new AdaptiveDelivery(peer, deployment, prefix);
         const first = item(),
             stale = worker();
@@ -240,6 +245,48 @@ integration('shared Capacitor fuse', () => {
         await outcome(await admit(a, item()), true);
         expect(await redis.hget(key, 'trip')).not.toBe(first.trip);
         expect(await redis.hmget(key, 'ack', 'reply')).toEqual([null, null]);
+    });
+    it('recovers with only a fresh POST ACK after the clean interval when reply tracking is off', async () => {
+        const first = item(),
+            base = a.key(first),
+            key = base + ':fuse';
+        await redis.set(
+            base + ':settings',
+            JSON.stringify({ revision: 1, overrides: { requiredReplyTypes: [], capacitorFuseThreshold: 0 } })
+        );
+        const failed = await admit(a, first);
+        await outcome(failed, true);
+        await a.fail(first, false, true);
+        await a.tick();
+        expect(await redis.hget(key, 'trip')).toBeTruthy();
+        expect(await redis.zcard(base + ':pending')).toBe(0);
+        async function tick() {
+            const model = JSON.parse((await redis.get(base + ':model'))!) as AdaptiveModel;
+            model.operator!.lastTickAt = Date.now() - 1200;
+            await redis.set(base + ':model', JSON.stringify(model));
+            await b.tick();
+        }
+        await redis.hincrby(key, 'last', -11000);
+        await tick();
+        expect(await redis.exists(key)).toBe(1);
+        await redis.hincrby(key, 'last', 11000);
+        const next = item();
+        const duplicate = await outcome(await admit(b, next), false);
+        await duplicate();
+        await reply(next);
+        await tick();
+        expect(await redis.hmget(key, 'ack', 'reply')).toEqual(['1', null]);
+        expect(await redis.hmget(base + ':capacitor-signals', 'acked', 'confirmed', 'missing')).toEqual([
+            '1',
+            null,
+            null
+        ]);
+        await redis.hincrby(key, 'last', -11000);
+        await tick();
+        expect(await redis.exists(key)).toBe(0);
+        const model = JSON.parse((await redis.get(base + ':model'))!) as AdaptiveModel;
+        expect(model.capacitor?.ackOnly).toBe(true);
+        expect(model.capacitor?.trip).toBeUndefined();
     });
     it('keeps fixed dispatch independent and does not issue a fuse permit', async () => {
         const data = item(),

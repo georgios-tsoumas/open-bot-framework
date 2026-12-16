@@ -1,10 +1,25 @@
 import { ConfigService } from '@nestjs/config';
-import { tuningDefaults, tuningFields, validateTuning } from './adaptive-tuning';
+import { tuningDefaults, tuningFields, validateTuning, requiresReply, tracksReplies } from './adaptive-tuning';
 import { initialModel } from './adaptive-policy';
 import { initialEquilibrium, paceEquilibrium } from './equilibrium-policy';
 
 describe('advanced tuning validation', () => {
     const defaults = tuningDefaults();
+    it('starts with no required activities and matches exact types or named events only', () => {
+        expect(defaults.replyTimeoutMs).toBe(120000);
+        expect(tracksReplies(defaults)).toBe(false);
+        expect(requiresReply(defaults, { type: 'message' })).toBe(false);
+        const rules = {
+            ...defaults,
+            ...validateTuning({ requiredReplyTypes: ['invoke'], requiredReplyEvents: ['webchat/join'] }, defaults)
+        };
+        expect(requiresReply(rules, { type: 'invoke' })).toBe(true);
+        expect(requiresReply(rules, { type: 'event', name: 'webchat/join' })).toBe(true);
+        expect(requiresReply(rules, { type: 'message', name: 'webchat/join' })).toBe(false);
+        expect(requiresReply(rules, { type: 'event', name: 'webchat/reaction' })).toBe(false);
+        expect(requiresReply(rules, { type: 'event', name: 'WEBCHAT/JOIN' })).toBe(false);
+        expect(requiresReply({ ...rules, requiredReplyTypes: ['event'] }, { type: 'event' })).toBe(true);
+    });
     it('matches every default and supports clearing all overrides', () => {
         expect(validateTuning({}, defaults)).toEqual({});
         expect(defaults.emergencyProtectionMs).toBe(120000);
@@ -27,6 +42,12 @@ describe('advanced tuning validation', () => {
             null,
             { enabled: 'true' },
             { arbitrary: 1 },
+            { requiredReplyTypes: 'event' },
+            { requiredReplyTypes: ['typing'] },
+            { requiredReplyEvents: [''] },
+            { requiredReplyEvents: [false] },
+            { requiredReplyEvents: [' webchat/join'] },
+            { requiredReplyEvents: Array<string>(65).fill('foo') },
             { capacitorFuseThreshold: -1 },
             { capacitorFuseThreshold: 0.5 },
             { capacitorFuseThreshold: 10001 },
