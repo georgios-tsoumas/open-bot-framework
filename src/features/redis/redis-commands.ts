@@ -30,7 +30,8 @@ export class RedisCommands {
             deadline: number,
             leaseMs: number,
             guardEnabled: string,
-            ...fuse: [] | [capacitor: string]
+            capacitor: string,
+            replyExpectation: 'required' | 'optional'
         ],
         number | [number, string]
     >('reserveAdaptive', 8, adaptive.reserveAdaptive);
@@ -132,7 +133,8 @@ export class RedisCommands {
             generation: string,
             fuseFailure: string,
             threshold: number,
-            windowMs: number
+            windowMs: number,
+            ackRequest: string
         ],
         number
     >('recordAttemptOutcome', 3, delivery.recordAttemptOutcome);

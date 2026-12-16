@@ -1,6 +1,7 @@
 import { ConfigService } from '@nestjs/config';
 import Redis from 'ioredis';
 import { randomUUID } from 'crypto';
+import type { AdaptiveModel } from './adaptive-policy';
 import { AdaptiveDelivery, AdaptiveDispatch } from './adaptive-delivery';
 
 const integration = process.env.OBF_TEST_REDIS_URI ? describe : describe.skip;
@@ -23,7 +24,10 @@ integration('live settings across adaptive workers', () => {
         await Promise.all([redis.quit(), peer.quit()]);
     });
     it('enables a connection despite a disabled environment default, preserves pending deadlines and isolates other bots', async () => {
-        const config = new ConfigService({ BOT_ADAPTIVE_ENABLED: false });
+        const config = new ConfigService({
+            BOT_ADAPTIVE_REQUIRED_ACTIVITY_TYPES: 'message',
+            BOT_ADAPTIVE_ENABLED: false
+        });
         const a = new AdaptiveDelivery(redis, config, prefix),
             b = new AdaptiveDelivery(peer, config, prefix);
         const first = item(),
@@ -49,11 +53,11 @@ integration('live settings across adaptive workers', () => {
         );
         await new Promise(resolve => setTimeout(resolve, 1100));
         await Promise.all([a.tick(), b.tick()]);
-        const model = JSON.parse((await redis.get(`${base}:model`))!);
+        const model = JSON.parse((await redis.get(`${base}:model`))!) as AdaptiveModel;
         expect(model.minimumRate).toBe(30);
         expect(model.settingsRevision).toBe(2);
         expect(await redis.get(markerKey)).toBe(marker);
-        expect(model.tuning.replyTimeoutMs).toBe(10000);
+        expect(model.tuning!.replyTimeoutMs).toBe(10000);
         expect(a.snapshot()[0]).toMatchObject({
             adaptiveEnabled: true,
             guardEnabled: true,
@@ -61,8 +65,32 @@ integration('live settings across adaptive workers', () => {
             settingsRevision: 2
         });
     });
-    it('a stale process cannot roll back a newer applied revision or its floor', async () => {
+    it('opts into a 120 second reply deadline and clears the list without a restart', async () => {
         const config = new ConfigService({ BOT_ADAPTIVE_ENABLED: true });
+        const a = new AdaptiveDelivery(redis, config, prefix),
+            b = new AdaptiveDelivery(peer, config, prefix);
+        const first = item(),
+            base = a.key(first);
+        await redis.set(
+            base + ':settings',
+            JSON.stringify({ revision: 1, overrides: { requiredReplyTypes: ['message'] } })
+        );
+        expect(await a.acquire(first)).toBe(0);
+        const marker = JSON.parse((await redis.get(a.request(first)))!) as { started: number; deadline: number };
+        expect(marker.deadline - marker.started).toBe(120000);
+        await redis.set(base + ':settings', JSON.stringify({ revision: 2, overrides: { requiredReplyTypes: [] } }));
+        await new Promise(resolve => setTimeout(resolve, 1100));
+        expect(await a.acquire(item())).toBe(0);
+        expect(await b.acquire(item('other'))).toBe(0);
+        expect(await redis.zrange(base + ':pending', 0, -1)).toEqual([a.request(first)]);
+        expect((await a.tuningFor(first)).requiredReplyTypes).toEqual([]);
+        expect(await redis.zcard(a.key(item('other')) + ':pending')).toBe(0);
+    });
+    it('a stale process cannot roll back a newer applied revision or its floor', async () => {
+        const config = new ConfigService({
+            BOT_ADAPTIVE_REQUIRED_ACTIVITY_TYPES: 'message',
+            BOT_ADAPTIVE_ENABLED: true
+        });
         const a = new AdaptiveDelivery(redis, config, prefix),
             stale = new AdaptiveDelivery(peer, config, prefix);
         const first = item(),
@@ -74,13 +102,16 @@ integration('live settings across adaptive workers', () => {
         );
         await a.acquire(first);
         await stale.acquire(item());
-        const model = JSON.parse((await redis.get(`${base}:model`))!);
+        const model = JSON.parse((await redis.get(`${base}:model`))!) as AdaptiveModel;
         expect(model.settingsRevision).toBe(3);
         expect(model.minimumRate).toBe(40);
         expect(model.rate).toBeGreaterThanOrEqual(40);
     });
     it('disabling clears queued admission without resetting model learning', async () => {
-        const config = new ConfigService({ BOT_ADAPTIVE_ENABLED: true });
+        const config = new ConfigService({
+            BOT_ADAPTIVE_REQUIRED_ACTIVITY_TYPES: 'message',
+            BOT_ADAPTIVE_ENABLED: true
+        });
         const a = new AdaptiveDelivery(redis, config, prefix);
         const first = item(),
             queued = item(),
@@ -98,7 +129,10 @@ integration('live settings across adaptive workers', () => {
         expect(await redis.get(`${base}:model`)).toBe(prior);
     });
     it('shares a fixed rate across workers, isolates connections and supports returning to adaptive mode', async () => {
-        const config = new ConfigService({ BOT_ADAPTIVE_ENABLED: true });
+        const config = new ConfigService({
+            BOT_ADAPTIVE_REQUIRED_ACTIVITY_TYPES: 'message',
+            BOT_ADAPTIVE_ENABLED: true
+        });
         const a = new AdaptiveDelivery(redis, config, prefix),
             b = new AdaptiveDelivery(peer, config, prefix);
         const first = item(),

@@ -9,7 +9,15 @@ import { AdaptiveModel, initialModel, learnReplySurface, ReplyObservation, withM
 import { guardReplyPressure, ReplyPressureObservation } from './reply-pressure-policy';
 import { initialEquilibrium, learnEquilibrium, paceEquilibrium, upgradeEquilibrium } from './equilibrium-policy';
 import { initialOperator, operate, operatorEmergency } from './operator-policy';
-import { AdaptiveTuning, TuningEnvelope, tuningDefaults, validateTuning } from './adaptive-tuning';
+import {
+    AdaptiveTuning,
+    TuningEnvelope,
+    tuningDefaults,
+    tuningFields,
+    validateTuning,
+    requiresReply,
+    tracksReplies
+} from './adaptive-tuning';
 
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const integer = (config: ConfigService, name: string, fallback: number, min: number, max: number) => {
@@ -21,6 +29,7 @@ const integer = (config: ConfigService, name: string, fallback: number, min: num
 export interface FusePermit {
     base?: string;
     generation?: string;
+    ackRequest?: string;
     threshold?: number;
     windowMs?: number;
 }
@@ -28,7 +37,7 @@ export interface AdaptiveDispatch {
     botConnectionId?: string;
     endpoint: string;
     conversationId: string;
-    activity: { id?: string; type?: string };
+    activity: { id?: string; type?: string; name?: string };
 }
 
 /** Shared per-bot-connection learner. Existing Redis connections only; HTTP ACK
@@ -94,7 +103,13 @@ export class AdaptiveDelivery {
             integer(config, 'BOT_ADAPTIVE_INITIAL_RATE', this.operatorEnabled ? 20 : 10, 1, 100000)
         );
         this.windowMs = integer(config, 'BOT_ADAPTIVE_WINDOW_MS', 2000, 100, 60000);
-        this.replyTimeoutMs = integer(config, 'BOT_ADAPTIVE_REPLY_TIMEOUT_MS', 30000, 100, 300000);
+        this.replyTimeoutMs = integer(
+            config,
+            'BOT_ADAPTIVE_REPLY_TIMEOUT_MS',
+            tuningFields.replyTimeoutMs.default,
+            100,
+            300000
+        );
         this.maxPending = integer(config, 'BOT_ADAPTIVE_MAX_PENDING', 4096, 1, 100000);
         this.retentionMs = integer(config, 'BOT_ADAPTIVE_RETENTION_SECONDS', 86400, 600, 2592000) * 1000;
         this.root = `${prefix}:adaptive:v1`;
@@ -230,11 +245,13 @@ export class AdaptiveDelivery {
         }
         if (!data.activity.id) throw new Error('Adaptive dispatch requires an activity id');
         await this.upgradeBeforeAdmission(base, settings);
+        const expectReply = requiresReply(tuning, data.activity);
+        const requestKey = this.request(data);
         const result = await RedisCommands.reserveAdaptive.execute(
             this.redis,
             `${base}:model`,
             `${base}:budget`,
-            this.request(data),
+            requestKey,
             this.correlation(data.conversationId),
             activityStreamKey(data.conversationId),
             `${this.root}:registry`,
@@ -259,13 +276,16 @@ export class AdaptiveDelivery {
             deadline,
             2000, // Poll sleep is capped at 250 ms; a disappeared worker cannot strand the head.
             String(this.guardEnabled || this.liveSettingsEnabled),
-            this.operatorEnabled && tuning.controller === 'capacitor' ? '1' : '0'
+            this.operatorEnabled && tuning.controller === 'capacitor' ? '1' : '0',
+            expectReply ? 'required' : 'optional'
         );
         if (result === -2) {
             // A peer already installed a different controller. Never send on a stale permit.
             this.settingsCache.delete(base);
             return 1;
         }
+        if (!expectReply && permit && (Array.isArray(result) ? result[0] : result) === 0)
+            permit.ackRequest = requestKey;
         if (Array.isArray(result)) {
             if (permit) {
                 permit.base = base;
@@ -391,7 +411,12 @@ export class AdaptiveDelivery {
         next.skipped += o.skipped;
         next.updates++;
         // Late replies still count in totals. Only the matching policy can learn their rate.
-        if (!!o.capacitor !== (model.tuning?.controller === 'capacitor')) return next;
+        if (
+            !model.tuning ||
+            !tracksReplies(model.tuning) ||
+            !!o.capacitor !== (model.tuning.controller === 'capacitor')
+        )
+            return next;
         next.lastWindow = o.window;
         if (o.ok) next.previousReplyMs = o.latencySum / o.ok;
         if (o.sent > 0 && o.ok === o.sent && !o.failed && !o.skipped) {
@@ -407,6 +432,7 @@ export class AdaptiveDelivery {
             const model = this.model(result[0], settings);
             const o = JSON.parse(result[1]) as CapacitorSignals;
             const prior = model.operator!;
+            const ackOnly = !tracksReplies(model.tuning!);
             if (prior.lastTickAt !== null && o.now - prior.lastTickAt < 1000) return;
             if (model.tuning!.controller === 'capacitor' && model.tuning!.enabled) {
                 const release = advanceCapacitor(model, o);
@@ -420,7 +446,7 @@ export class AdaptiveDelivery {
                         base + ':fuse',
                         o.trip ?? '',
                         o.last ?? 0,
-                        release ? '1' : '0'
+                        release ? (ackOnly ? 'ack' : '1') : '0'
                     )
                 ) {
                     this.summaries.set(base.slice(-16), model);
@@ -441,9 +467,13 @@ export class AdaptiveDelivery {
                           demand: o.demand,
                           waiting: o.waiting,
                           httpErrors: Math.max(0, o.http - (prior.seenHttp ?? 0)),
-                          missingTimeouts: Math.max(0, o.missing - (prior.seenMissing ?? 0)),
+                          missingTimeouts: ackOnly ? 0 : Math.max(0, o.missing - (prior.seenMissing ?? 0)),
                           confirmedSafeRate: prior.knownSafeRate,
-                          postCutReplies: o.latestReplyStarted > (prior.emergencyCutAt ?? o.now) ? 1 : 0
+                          postCutReplies:
+                              (ackOnly ? (o.latestAckStarted ?? 0) : o.latestReplyStarted) >
+                              (prior.emergencyCutAt ?? o.now)
+                                  ? 1
+                                  : 0
                       },
                       operatorEmergency,
                       model.minimumRate,

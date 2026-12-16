@@ -23,7 +23,11 @@ integration('bounded dashboard history on shared Redis', () => {
         redis = new Redis(process.env.OBF_TEST_REDIS_URI!);
         await redis.ping();
         prefix = `obf-dashboard-test-${randomUUID()}`;
-        const config = new ConfigService({ BOT_ADAPTIVE_ENABLED: 'true', DISPATCH_PREFIX: prefix });
+        const config = new ConfigService({
+            BOT_ADAPTIVE_REQUIRED_ACTIVITY_TYPES: 'message',
+            BOT_ADAPTIVE_ENABLED: 'true',
+            DISPATCH_PREFIX: prefix
+        });
         adaptive = new AdaptiveDelivery(redis, config, prefix);
         base = adaptive.key({ botConnectionId: bot.id, endpoint: bot.endpoint });
         service = new DashboardService(
@@ -61,6 +65,7 @@ integration('bounded dashboard history on shared Redis', () => {
             adaptive = new AdaptiveDelivery(
                 redis,
                 new ConfigService({
+                    BOT_ADAPTIVE_REQUIRED_ACTIVITY_TYPES: 'message',
                     BOT_ADAPTIVE_ENABLED: 'true',
                     BOT_ADAPTIVE_STRATEGY: 'errors',
                     BOT_ADAPTIVE_INITIAL_RATE: initialRate
@@ -105,7 +110,11 @@ integration('bounded dashboard history on shared Redis', () => {
         const replica = new DashboardService(
             redis,
             { find: () => Promise.resolve([bot]) } as unknown as Repository<OpenBot>,
-            new ConfigService({ BOT_ADAPTIVE_ENABLED: 'true', DISPATCH_PREFIX: prefix }),
+            new ConfigService({
+                BOT_ADAPTIVE_REQUIRED_ACTIVITY_TYPES: 'message',
+                BOT_ADAPTIVE_ENABLED: 'true',
+                DISPATCH_PREFIX: prefix
+            }),
             { enabled: false } as StackHealthService,
             {} as DrainStateService
         );
@@ -134,7 +143,11 @@ integration('bounded dashboard history on shared Redis', () => {
         expect(result.connection.history.length).toBeGreaterThan(58);
     });
     it('uses saved enablement before traffic and ignores stale historical mode flags', async () => {
-        const config = new ConfigService({ BOT_ADAPTIVE_ENABLED: 'false', DISPATCH_PREFIX: prefix });
+        const config = new ConfigService({
+            BOT_ADAPTIVE_REQUIRED_ACTIVITY_TYPES: 'message',
+            BOT_ADAPTIVE_ENABLED: 'false',
+            DISPATCH_PREFIX: prefix
+        });
         const create = () =>
             new DashboardService(
                 redis,

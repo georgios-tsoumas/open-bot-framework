@@ -11,6 +11,28 @@ export const claimAttempt = `if redis.call('GET',KEYS[3]) ~= ARGV[1] then return
                      redis.call('SET',KEYS[1],'started','EX',ARGV[2]); return count`;
 
 export const recordAttemptOutcome = `if redis.call('GET',KEYS[3]) ~= ARGV[5] then return 0 end
+-- Optional activities have no callback deadline. Record successful POSTs
+-- separately so retries of the receipt write cannot duplicate evidence.
+if ARGV[11] and ARGV[11]~='' and ARGV[4]=='acknowledged' and redis.call('GET',KEYS[1])=='started' then
+  local raw=redis.call('GET',ARGV[11])
+  if raw then
+    local m=cjson.decode(raw)
+    if m.optional and m.operator then
+      local signals=m.base..(m.capacitor and ':capacitor-signals' or ':operator-signals')
+      redis.call('HINCRBY',signals,'acked',1)
+      local t=redis.call('TIME')
+      local epoch=math.floor((tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000))/m.windowMs)
+      local sample=m.base..':signal:'..epoch
+      redis.call('HINCRBY',sample,'acked',1)
+      redis.call('PEXPIRE',sample,m.windowMs*32)
+      if m.started>tonumber(redis.call('HGET',signals,'latestAckStarted') or '0') then
+        redis.call('HSET',signals,'latestAckStarted',m.started)
+      end
+      redis.call('PEXPIRE',signals,m.ttl)
+    end
+    if m.optional then redis.call('DEL',ARGV[11]) end
+  end
+end
 -- Attach the fuse to the first atomic receipt write. A repeated write after a lost
 -- Redis response must not re-trip the same attempt. An ACK can arrive after a reply.
 if ARGV[6] and ARGV[6]~='' and redis.call('GET',KEYS[1])=='started' then

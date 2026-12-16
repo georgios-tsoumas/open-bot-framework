@@ -4,7 +4,7 @@ import { randomUUID } from 'crypto';
 import { AdaptiveDelivery, AdaptiveDispatch } from './adaptive-delivery';
 import { RedisCommands } from '../redis/redis-commands';
 import { initialOperator } from './operator-policy';
-import { initialModel } from './adaptive-policy';
+import { initialModel, AdaptiveModel } from './adaptive-policy';
 
 const integration = process.env.OBF_TEST_REDIS_URI ? describe : describe.skip;
 integration('operator shared runtime', () => {
@@ -20,7 +20,10 @@ integration('operator shared runtime', () => {
         redis = new Redis(process.env.OBF_TEST_REDIS_URI!);
         peer = redis.duplicate();
         prefix = `obf-operator-test-${randomUUID()}`;
-        const config = new ConfigService({ BOT_ADAPTIVE_ENABLED: true });
+        const config = new ConfigService({
+            BOT_ADAPTIVE_REQUIRED_ACTIVITY_TYPES: 'message',
+            BOT_ADAPTIVE_ENABLED: true
+        });
         a = new AdaptiveDelivery(redis, config, prefix);
         b = new AdaptiveDelivery(peer, config, prefix);
     });
@@ -29,7 +32,10 @@ integration('operator shared runtime', () => {
         if (keys.length) await redis.del(...keys);
         await Promise.all([redis.quit(), peer.quit()]);
     });
-    const read = async (base: string) => JSON.parse((await redis.get(`${base}:model`))!);
+    const read = async (base: string) =>
+        JSON.parse((await redis.get(`${base}:model`))!) as AdaptiveModel & {
+            operator: ReturnType<typeof initialOperator>;
+        };
     async function demand(base: string, n = 50) {
         const now = Date.now();
         const batch = redis.multi();
@@ -105,7 +111,7 @@ integration('operator shared runtime', () => {
         model.operator.knownSafeRate = 36;
         await redis.set(`${base}:model`, JSON.stringify(model));
         const markerKey = (await redis.zrange(`${base}:pending`, 0, -1))[0];
-        const marker = JSON.parse((await redis.get(markerKey))!);
+        const marker = JSON.parse((await redis.get(markerKey))!) as { deadline: number };
         marker.deadline = Date.now() - 1;
         await redis.set(markerKey, JSON.stringify(marker));
         await redis.zadd(`${base}:pending`, marker.deadline, markerKey);
@@ -155,7 +161,10 @@ integration('operator shared runtime', () => {
             JSON.stringify({ revision: 1, overrides: { emergencyProtectionMs: 30000 } })
         );
         await demand(base, 60);
-        const config = new ConfigService({ BOT_ADAPTIVE_ENABLED: true });
+        const config = new ConfigService({
+            BOT_ADAPTIVE_REQUIRED_ACTIVITY_TYPES: 'message',
+            BOT_ADAPTIVE_ENABLED: true
+        });
         const worker = new AdaptiveDelivery(redis, config, prefix);
         await Promise.all([worker.tick(), b.tick()]);
         const recovered = await read(base);

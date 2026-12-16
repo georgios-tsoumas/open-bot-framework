@@ -247,10 +247,12 @@ export class DirectlineConversationService {
         // Message text is user content and stays out of the logs.
         this.logger.verbose(`Bot replies with type: ${newActivity.type}, id: ${newActivity.id}`);
         const watermark = await this.publisher.publish(conversationId, newActivity, seq);
-        if (seq !== null && this.dispatch?.adaptive?.enabled) {
+        // A per-connection override can enable tracking even with a Fixed deployment default.
+        const adaptive = this.dispatch?.adaptive;
+        if (seq !== null && (adaptive?.enabled || adaptive?.liveSettingsEnabled)) {
             // Only the authenticated bot callback contributes a sample. Echoes,
             // typing and socket replay cannot masquerade as bot work completing.
-            await this.dispatch.adaptive
+            await adaptive
                 .observe(conversationId, watermark, newActivity.replyToId)
                 .catch((err: unknown) => this.logger.warn({ err }, 'Reply latency observation unavailable'));
         }

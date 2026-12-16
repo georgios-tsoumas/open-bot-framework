@@ -18,7 +18,6 @@ import {
 import { apiClient } from '@/services/api';
 import { OperationsData, MetricPoint } from '@/types/dashboard';
 import { MetricChart, metric, timeLabel } from '@/components/MetricChart';
-import { AdvancedAdaptiveSettings } from '@/components/AdvancedAdaptiveSettings';
 
 const blue = '#818cf8',
     teal = '#14b8a6',
@@ -93,6 +92,10 @@ export function OperationsPage() {
         };
     }, [bot, minutes, paused, refresh]);
     const conn = data?.connection.latest;
+    const ackOnly =
+        data?.deliveryMode === 'adaptive' &&
+        data.replyTracking === false &&
+        (data.adaptiveController === 'operator' || data.adaptiveController === 'capacitor');
     const capacitor = conn?.controller === 'capacitor';
     const operatorMetrics = capacitor || conn?.controller === 'operator';
     const modeLabel =
@@ -225,28 +228,35 @@ export function OperationsPage() {
                             : 'No adaptive samples for this connection yet. History begins when it receives traffic.'}
                 </div>
             )}
-            {data?.selectedBotId && <AdvancedAdaptiveSettings key={data.selectedBotId} botId={data.selectedBotId} />}
             <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
                 <Stat
                     icon={Waves}
-                    label="Actual bot throughput"
-                    value={metric(usable?.completed)}
-                    unit="replies/s"
+                    label={ackOnly ? 'Acknowledged POSTs' : 'Actual bot throughput'}
+                    value={metric(ackOnly ? usable?.acknowledged : usable?.completed)}
+                    unit={ackOnly ? 'ACKs/s' : 'replies/s'}
                     detail={`Sending ${metric(usable?.sent)} /s · allowance ${metric(usable?.allowance)} /s`}
                 />
                 <Stat
                     icon={Clock3}
                     label="Actual reply latency"
-                    value={metric(usable?.meanMs, 0)}
-                    unit="ms avg"
-                    detail={`P95 ${metric(usable?.p95Ms, 0)} ms · completed replies`}
+                    value={ackOnly ? 'Off' : metric(usable?.meanMs, 0)}
+                    unit={ackOnly ? '' : 'ms avg'}
+                    detail={
+                        ackOnly
+                            ? 'No replies required · recovery uses POST acknowledgments'
+                            : `P95 ${metric(usable?.p95Ms, 0)} ms · completed replies`
+                    }
                 />
                 <Stat
                     icon={ShieldCheck}
-                    label="Failed reply observations"
-                    value={metric(usable?.failurePercent)}
-                    unit="%"
-                    detail={`${metric(usable?.failed)} /s · missing replies or terminal failures`}
+                    label={ackOnly ? 'Failed POST attempts' : 'Failed reply observations'}
+                    value={metric(ackOnly ? usable?.failed : usable?.failurePercent)}
+                    unit={ackOnly ? '/s' : '%'}
+                    detail={
+                        ackOnly
+                            ? 'Failed deliveries and retries'
+                            : `${metric(usable?.failed)} /s · missing replies or terminal failures`
+                    }
                 />
                 <Stat
                     icon={Gauge}
@@ -260,14 +270,20 @@ export function OperationsPage() {
                 <MetricChart
                     {...chart}
                     title="Adaptive throughput"
-                    description="Shared allowance vs actual sends and replies. A reduction is protection, not necessarily a delivery failure."
+                    description={
+                        ackOnly
+                            ? 'Shared allowance, actual sends and successful POST acknowledgments. Reply tracking is disabled.'
+                            : 'Shared allowance, actual sends and tracked replies.'
+                    }
                     data={history}
                     unit="messages / second"
                     series={[
                         { key: 'allowance', label: 'Allowed', color: blue, dashed: true },
                         ...(operatorMetrics ? [{ key: 'demand', label: 'Incoming', color: '#a78bfa' }] : []),
                         { key: 'sent', label: 'Sent', color: amber },
-                        { key: 'completed', label: 'Replied', color: teal }
+                        ackOnly
+                            ? { key: 'acknowledged', label: 'Acknowledged', color: teal }
+                            : { key: 'completed', label: 'Replied', color: teal }
                     ]}
                 />
                 <section className="ops-panel flex flex-col">
@@ -297,7 +313,7 @@ export function OperationsPage() {
                               ? 'Waiting for a fresh controller observation.'
                               : capacitor
                                 ? conn?.fuseActive
-                                    ? 'Fuse tripped. Admission is at the minimum until fresh acknowledgments and replies confirm recovery.'
+                                    ? 'Fuse tripped. Recovery requires a clean period and a successful POST. A tracked reply is also required when reply tracking is on.'
                                     : 'The RC filter smooths demand. The limiter controls recovery after a failure.'
                                 : operatorMetrics
                                   ? 'Demand drives additive probes. Transport errors hold or reduce the rate; missing replies trigger emergency cuts.'
@@ -450,7 +466,7 @@ export function OperationsPage() {
                 <MetricChart
                     {...chart}
                     title="Replies still in flight"
-                    description="Outstanding correlated replies are not failures before their deadline. Exposure estimates are available for the legacy controller."
+                    description="Only activities selected in the bot’s reply expectations count toward pending replies."
                     data={history}
                     unit="requests"
                     series={[

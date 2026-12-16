@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Edit2, KeyRound, MessageSquare, ArrowRight } from 'lucide-react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useFetch } from '@/hooks/useFetch';
+import { AdvancedAdaptiveSettings } from '@/components/AdvancedAdaptiveSettings';
 import { apiClient } from '@/services/api';
 import {
   Card,
@@ -115,6 +116,8 @@ export const BotDetailsPage: React.FC = () => {
           onClick={() => navigate(`/bots/${botId}/webchat`)}
         />
       </div>
+
+      <AdvancedAdaptiveSettings key={botId} botId={botId} />
 
       <Modal
         isOpen={editOpen}

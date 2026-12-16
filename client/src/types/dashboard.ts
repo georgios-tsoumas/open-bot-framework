@@ -4,6 +4,7 @@ export interface OperationsData {
     retentionMinutes: number;
     adaptiveEnabled: boolean;
     adaptiveController?: string;
+    replyTracking?: boolean;
     deliveryMode?: 'adaptive' | 'fixed' | 'deployment' | 'dummy';
     fixedRate?: number | null;
     stackMode: boolean;

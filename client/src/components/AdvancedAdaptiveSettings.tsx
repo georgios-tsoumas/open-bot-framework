@@ -1,13 +1,27 @@
 import { useEffect, useState } from 'react';
 import { apiClient } from '@/services/api';
 
+import { ReplyExpectations } from './ReplyExpectations';
+
+export type SettingsValues = Record<string, number | boolean | string | string[]>;
+const same = (a: SettingsValues[string], b: SettingsValues[string]) =>
+    Array.isArray(a) ? JSON.stringify(a) === JSON.stringify(b) : a === b;
+const settingLabel: Record<string, string> = {
+    enabled: 'Adaptive mode',
+    controller: 'Controller',
+    requiredReplyTypes: 'Activity types',
+    requiredReplyEvents: 'Event names'
+};
+const describe = (value: SettingsValues[string]) =>
+    Array.isArray(value) ? value.join(', ') || 'None' : value === 'operator' ? 'Empirical' : String(value);
+
 export interface AdaptiveSettingsView {
     botId: string;
     revision: number;
     runtimeRevision: number | null;
-    defaults: Record<string, number | boolean | string>;
-    overrides: Record<string, number | boolean | string>;
-    effective: Record<string, number | boolean | string>;
+    defaults: SettingsValues;
+    overrides: SettingsValues;
+    effective: SettingsValues;
     fields: Record<
         string,
         { label: string; default: number; min: number; max: number; unit: string; group: string; help: string }
@@ -18,16 +32,16 @@ export interface AdaptiveSettingsView {
         revision: number;
         at: string;
         actor: string;
-        overrides: Record<string, number | boolean | string>;
-        effective?: Record<string, number | boolean | string>;
+        overrides: SettingsValues;
+        effective?: SettingsValues;
     }>;
     restartOnly: Record<string, string | number>;
 }
 
 export function AdvancedAdaptiveSettings({ botId }: { botId: string }) {
-    const [open, setOpen] = useState(false);
+    const [open, setOpen] = useState(true);
     const [data, setData] = useState<AdaptiveSettingsView | null>(null);
-    const [draft, setDraft] = useState<Record<string, number | boolean | string>>({});
+    const [draft, setDraft] = useState<SettingsValues>({});
     const [acknowledged, setAcknowledged] = useState(false);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
@@ -58,13 +72,18 @@ export function AdvancedAdaptiveSettings({ botId }: { botId: string }) {
             cancelled = true;
         };
     }, [botId, open, reload]);
-    const changes = data ? Object.keys(draft).filter(key => draft[key] !== data.effective[key]) : [];
+    const changes = data ? Object.keys(draft).filter(key => !same(draft[key], data.effective[key])) : [];
     const selectable = data?.restartOnly.strategy === 'operator' || data?.restartOnly.strategy === 'capacitor';
     const mode = !draft.enabled ? 'fixed' : selectable ? String(draft.controller ?? 'operator') : 'equilibrium';
+    const types = Array.isArray(draft.requiredReplyTypes) ? draft.requiredReplyTypes : [];
+    const events = Array.isArray(draft.requiredReplyEvents) ? draft.requiredReplyEvents : [];
+    const replySettings = Array.isArray(data?.defaults.requiredReplyTypes);
     const visible = (key: string) =>
         mode === 'fixed'
             ? key === 'fixedRate'
-            : key !== 'fixedRate' && (!key.startsWith('capacitor') || mode === 'capacitor');
+            : (!replySettings || key !== 'replyTimeoutMs') &&
+              key !== 'fixedRate' &&
+              (!key.startsWith('capacitor') || mode === 'capacitor');
     const fuseThreshold = Number(draft.capacitorFuseThreshold);
     const fuseWindow = Number(draft.capacitorFuseWindowSeconds);
     const validFuse = (key: string, value: number) => {
@@ -79,7 +98,7 @@ export function AdvancedAdaptiveSettings({ botId }: { botId: string }) {
         setError('');
         setNotice('');
         const overrides = Object.fromEntries(
-            Object.entries(draft).filter(([key, value]) => value !== data.defaults[key])
+            Object.entries(draft).filter(([key, value]) => !same(value, data.defaults[key]))
         );
         try {
             const next = await apiClient.saveAdaptiveSettings(botId, data.revision, overrides, acknowledged);
@@ -203,6 +222,19 @@ export function AdvancedAdaptiveSettings({ botId }: { botId: string }) {
                                         workers for this bot.
                                     </p>
                                 )}
+                                {mode !== 'fixed' && replySettings && (
+                                    <ReplyExpectations
+                                        types={types}
+                                        events={events}
+                                        timeout={Number(draft.replyTimeoutMs)}
+                                        field={data.fields.replyTimeoutMs}
+                                        onChange={(key, value) => {
+                                            setDraft({ ...draft, [key]: value });
+                                            setAcknowledged(false);
+                                            setNotice('');
+                                        }}
+                                    />
+                                )}
                                 {[
                                     ...new Set(
                                         Object.entries(data.fields)
@@ -210,11 +242,7 @@ export function AdvancedAdaptiveSettings({ botId }: { botId: string }) {
                                             .map(([, f]) => f.group)
                                     )
                                 ].map(group => (
-                                    <details
-                                        key={group}
-                                        className="rounded-lg border border-current/10 p-4"
-                                        open={group === 'Admission' || group === 'Capacitor'}
-                                    >
+                                    <details key={group} className="rounded-lg border border-current/10 p-4" open>
                                         <summary className="cursor-pointer text-sm font-semibold">{group}</summary>
                                         <div className="grid md:grid-cols-2 gap-5 mt-5">
                                             {Object.entries(data.fields)
@@ -263,13 +291,8 @@ export function AdvancedAdaptiveSettings({ botId }: { botId: string }) {
                                         <ul className="mt-2 space-y-1">
                                             {changes.map(key => (
                                                 <li key={key}>
-                                                    {data.fields[key]?.label ||
-                                                        (key === 'controller' ? 'Controller' : 'Adaptive mode')}
-                                                    :{' '}
-                                                    {data.effective[key] === 'operator'
-                                                        ? 'Empirical'
-                                                        : String(data.effective[key])}{' '}
-                                                    → {draft[key] === 'operator' ? 'Empirical' : String(draft[key])}
+                                                    {data.fields[key]?.label || settingLabel[key] || key}{' '}
+                                                    {describe(data.effective[key])} → {describe(draft[key])}
                                                 </li>
                                             ))}
                                         </ul>
@@ -291,6 +314,10 @@ export function AdvancedAdaptiveSettings({ botId }: { botId: string }) {
                                             !acknowledged ||
                                             (!!data.fields.capacitorFuseThreshold && !fuseValid) ||
                                             !changes.length ||
+                                            (replySettings &&
+                                                (!Number.isSafeInteger(draft.replyTimeoutMs) ||
+                                                    Number(draft.replyTimeoutMs) < data.fields.replyTimeoutMs.min ||
+                                                    Number(draft.replyTimeoutMs) > data.fields.replyTimeoutMs.max)) ||
                                             Object.values(draft).some(v => typeof v === 'number' && !Number.isFinite(v))
                                         }
                                         onClick={() => void save()}
@@ -310,7 +337,7 @@ export function AdvancedAdaptiveSettings({ botId }: { botId: string }) {
                                     </button>
                                 </div>
                             </fieldset>
-                            <details className="text-xs text-content-muted">
+                            <details open className="text-xs text-content-muted">
                                 <summary className="cursor-pointer">Deployment settings · read only</summary>
                                 <p className="mt-2">
                                     These define observation history or process structure and require a coordinated
@@ -324,7 +351,7 @@ export function AdvancedAdaptiveSettings({ botId }: { botId: string }) {
                                     ))}
                                 </ul>
                             </details>
-                            <details className="text-xs text-content-muted">
+                            <details open className="text-xs text-content-muted">
                                 <summary className="cursor-pointer">Recent changes ({data.history.length})</summary>
                                 <ul className="space-y-2 mt-3">
                                     {[...data.history].reverse().map(h => (

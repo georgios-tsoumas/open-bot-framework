@@ -88,6 +88,9 @@ integration('durable advanced settings', () => {
         const overrides = {
             enabled: true,
             controller: 'capacitor',
+            requiredReplyTypes: ['message', 'invoke'],
+            requiredReplyEvents: ['webchat/join'],
+            replyTimeoutMs: 89000,
             capacitorResistanceSeconds: 7,
             capacitorFuseThreshold: 0,
             capacitorFuseWindowSeconds: 15

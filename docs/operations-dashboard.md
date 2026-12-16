@@ -14,8 +14,7 @@ Whole-pod capacity requires the stack launcher (`OBF_STACK_MODE=1`).
 
 ## Advanced throughput settings
 
-Select a bot connection, then expand **Advanced throughput settings** beneath
-the connection selector. The panel warns: **Do NOT change these settings unless
+Open **Bots** and select the connection. **Advanced throughput settings** and its sections open by default. You can collapse them individually. You can also use **Configure** beside the selected connection on the read-only Operations page. The panel warns: **Do NOT change these settings unless
 you know what you are doing.** Changes require reviewing the before/after values,
 acknowledging the warning, and choosing **Save and apply**. Merely opening the
 panel or loading defaults/history does not change traffic.
@@ -57,6 +56,16 @@ to the bot connection. It is tested against PostgreSQL, including repeat startup
 The MySQL migration variant is provided but has not been integration-tested.
 No additional migration is needed for subsequent dashboard edits.
 
+## Reply expectations
+
+In either adaptive mode, add an **Activity type** such as `message` or `invoke`, or an **Event name** such as `webchat/join`. Names are exact and case-sensitive. An event name applies only to activities with type `event`. Adding the type `event` requires replies for every event, including likes. To require ordinary messages and the greeting while keeping reactions silent, add the type `message` and the event name `webchat/join`. Typing indicators are always excluded.
+
+The default list is empty. With no entries, reply delay and missing callbacks do not control throughput. Empirical and Capacitor use POST acknowledgments when recovery requires fresh evidence. POST retries, transport failures, the Capacitor fuse and conversation ordering remain active. Bot callbacks still reach clients.
+
+The reply deadline defaults to **120,000 ms** (1,000–300,000 ms). Existing environment and bot overrides take precedence. Each new dispatch uses the rules and deadline active at admission. This does not extend the HTTP timeout or Kafka dispatch budget. Provide `replyToId` when possible. A callback without an ID can be attributed only to a single pending tracked activity and may be ambiguous when a bot sends unsolicited replies.
+
+The advanced settings API accepts arrays `requiredReplyTypes` and `requiredReplyEvents` with up to 64 names each. The deployment default for activity types is `BOT_ADAPTIVE_REQUIRED_ACTIVITY_TYPES`. Clear the list in bot configuration to override a nonempty deployment default. Upgrade all roles before saving these new overrides. Older workers reject unknown keys.
+
 ## Reading the graphs
 
 - **Adaptive throughput:** the shared per-connection allowance, actual sends and
@@ -67,8 +76,7 @@ No additional migration is needed for subsequent dashboard edits.
   combines delays of 32 seconds and longer.
 - **Backpressure:** healthy-profile expected slow replies, observed slow replies
   across the full backlog, and requests waiting for adaptive admission.
-- **Outstanding work:** replies still pending, probe exposure and its budget.
-  Outstanding requests are not reported as failed before their deadlines.
+- **Outstanding work** shows pending tracked replies, probe exposure and its budget. Unlisted activities do not occupy pending reply slots. While reply tracking is off, Operations shows acknowledged POSTs separately and marks reply latency as off.
 - **Failures:** terminal failure or missing-reply observations per second and
   percentage of classified completions. Excluded ambiguous/retried observations
   appear separately. This is not a count of every HTTP retry attempt.

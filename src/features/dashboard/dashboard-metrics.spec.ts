@@ -132,6 +132,10 @@ describe('operations metric semantics', () => {
     });
 });
 
+it('keeps transport acknowledgments separate from actual replies', () => {
+    const sample = connectionSample(initialModel(20), [{ acked: '24', sent: '24' }], 0, 0, 2000, true, Date.now());
+    expect(sample).toMatchObject({ acknowledged: 4, completed: 0, meanMs: null, failed: 0 });
+});
 it('reports sampled fuse pressure separately from the active latch', () => {
     const model = {
         ...initialModel(36),

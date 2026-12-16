@@ -21,6 +21,7 @@ integration('adaptive actual-reply correlation and distributed learning', () => 
     let redis: Redis, peer: Redis, prefix: string, a: AdaptiveDelivery, b: AdaptiveDelivery;
     const config = () =>
         new ConfigService({
+            BOT_ADAPTIVE_REQUIRED_ACTIVITY_TYPES: 'message',
             BOT_ADAPTIVE_ENABLED: 'true',
             BOT_ADAPTIVE_STRATEGY: 'latency',
             BOT_ADAPTIVE_INITIAL_RATE: '100',
@@ -135,8 +136,11 @@ integration('adaptive actual-reply correlation and distributed learning', () => 
         await redis.hset(`${base}:budget`, 'ageHistoryStartedAt', now);
         expect((await read()).sentAges).toBeUndefined();
     });
-    it('starts shared recovery and records a real reply with only the adaptive enable flag', async () => {
-        const defaults = new ConfigService({ BOT_ADAPTIVE_ENABLED: 'true' });
+    it('records an actual reply when messages are selected', async () => {
+        const defaults = new ConfigService({
+            BOT_ADAPTIVE_REQUIRED_ACTIVITY_TYPES: 'message',
+            BOT_ADAPTIVE_ENABLED: 'true'
+        });
         a = new AdaptiveDelivery(redis, defaults, prefix);
         b = new AdaptiveDelivery(peer, defaults, prefix);
         const item = data();
@@ -154,7 +158,11 @@ integration('adaptive actual-reply correlation and distributed learning', () => 
     it.each(['errors', 'latency'] as const)(
         'repairs a persisted 0.1 allowance on admission in %s mode',
         async strategy => {
-            const c = new ConfigService({ BOT_ADAPTIVE_ENABLED: 'true', BOT_ADAPTIVE_STRATEGY: strategy });
+            const c = new ConfigService({
+                BOT_ADAPTIVE_REQUIRED_ACTIVITY_TYPES: 'message',
+                BOT_ADAPTIVE_ENABLED: 'true',
+                BOT_ADAPTIVE_STRATEGY: strategy
+            });
             a = new AdaptiveDelivery(redis, c, prefix);
             b = new AdaptiveDelivery(peer, c, prefix);
             const item = data(),
@@ -173,7 +181,11 @@ integration('adaptive actual-reply correlation and distributed learning', () => 
     it.each(['errors', 'latency'] as const)(
         'repairs a registered idle model without completed cohorts in %s mode',
         async strategy => {
-            const c = new ConfigService({ BOT_ADAPTIVE_ENABLED: 'true', BOT_ADAPTIVE_STRATEGY: strategy });
+            const c = new ConfigService({
+                BOT_ADAPTIVE_REQUIRED_ACTIVITY_TYPES: 'message',
+                BOT_ADAPTIVE_ENABLED: 'true',
+                BOT_ADAPTIVE_STRATEGY: strategy
+            });
             a = new AdaptiveDelivery(redis, c, prefix);
             const item = data();
             await a.acquire(item);
@@ -694,6 +706,109 @@ integration('adaptive actual-reply correlation and distributed learning', () => 
         expect(model.failures).toBe(1);
         expect(model.successes).toBe(0);
         expect(model.rate).toBeLessThan(100);
+    });
+    it.each(['operator', 'capacitor'])('only penalizes an unanswered message under %s', async strategy => {
+        const cfg = new ConfigService({
+            BOT_ADAPTIVE_REQUIRED_ACTIVITY_TYPES: 'message',
+            BOT_ADAPTIVE_ENABLED: true,
+            BOT_ADAPTIVE_STRATEGY: strategy,
+            BOT_ADAPTIVE_WINDOW_MS: 100,
+            BOT_ADAPTIVE_REPLY_TIMEOUT_MS: 300
+        });
+        const sender = new AdaptiveDelivery(redis, cfg, prefix);
+        const observer = new AdaptiveDelivery(peer, cfg, prefix);
+        const msg = data('required'),
+            silent = data('optional'),
+            base = sender.key(silent);
+        expect(await sender.acquire(msg)).toBe(0);
+        const mixed = data('required', msg.conversationId);
+        mixed.activity.type = 'event';
+        for (const type of [
+            'event',
+            'messageReaction',
+            'conversationUpdate',
+            'invoke',
+            'installationUpdate',
+            'custom',
+            undefined
+        ]) {
+            const d = data('optional', silent.conversationId);
+            d.activity.type = type;
+            await sleep(55);
+            expect(await sender.acquire(d)).toBe(0);
+            expect(await redis.zcard(base + ':pending')).toBe(0);
+            if (type === 'event') expect(await sender.acquire(mixed)).toBe(0);
+        }
+        await sleep(410);
+        await Promise.all([sender.tick(), observer.tick()]);
+        const signals = ':' + strategy + '-signals';
+        expect(await redis.hmget(base + signals, 'missing', 'confirmed')).toEqual([null, null]);
+        expect(await redis.zcard(base + ':cohorts')).toBe(0);
+        expect(await redis.get(sender.request(mixed))).toBeNull();
+        const m = JSON.parse((await redis.get(base + ':model'))!) as AdaptiveModel;
+        expect(m.operator?.mode).not.toBe('emergency');
+        expect(m.failures).toBe(0);
+        expect(await redis.hget(sender.key(msg) + signals, 'missing')).toBe('1');
+        const required = JSON.parse((await redis.get(sender.key(msg) + ':model'))!) as AdaptiveModel;
+        expect(required.operator?.mode).toBe('emergency');
+    });
+    it('keeps unlisted activities out of message correlation and ignores late optional callbacks', async () => {
+        const event = data(),
+            msg = data('one', event.conversationId),
+            base = a.key(msg);
+        event.activity.type = 'event';
+        expect(await a.acquire(event)).toBe(0);
+        await sleep(14);
+        expect(await b.acquire(msg)).toBe(0);
+        const cursor = await reply(event);
+        await b.observe(event.conversationId, cursor, event.activity.id);
+        expect(await redis.zrange(base + ':pending', 0, -1)).toEqual([a.request(msg)]);
+        await reply(msg);
+        const late = data('late');
+        late.activity.type = 'invoke';
+        expect(await a.acquire(late)).toBe(0);
+        await b.observe(late.conversationId, 'v2:' + (Date.now() + 1000) + '-0', late.activity.id);
+        await sleep(225);
+        await reply(late);
+        await a.tick();
+        const m = JSON.parse((await redis.get(base + ':model'))!) as AdaptiveModel;
+        expect(m.successes).toBe(1);
+        expect(m.failures).toBe(0);
+        expect(await redis.zcard(a.key(late) + ':cohorts')).toBe(0);
+    });
+    it('matches a configured named event only, preserving transport failures on unlisted activities', async () => {
+        const event = data(),
+            failed = data('failed'),
+            like = data('one', event.conversationId);
+        event.activity.type = 'event';
+        event.activity.name = 'webchat/join';
+        failed.activity.type = 'messageReaction';
+        like.activity.type = 'event';
+        like.activity.name = 'webchat/reaction';
+        const cfg = new ConfigService({ BOT_ADAPTIVE_ENABLED: true, BOT_ADAPTIVE_WINDOW_MS: 100 });
+        a = new AdaptiveDelivery(redis, cfg, prefix);
+        b = new AdaptiveDelivery(peer, cfg, prefix);
+        await redis.set(
+            a.key(event) + ':settings',
+            JSON.stringify({ revision: 1, overrides: { requiredReplyEvents: ['webchat/join'] } })
+        );
+        expect(await a.acquire(like)).toBe(0);
+        expect(await redis.zcard(a.key(event) + ':pending')).toBe(0);
+        await sleep(60);
+        expect(await a.acquire(event)).toBe(0);
+        const [seconds, micro] = await redis.time();
+        await b.observe(
+            event.conversationId,
+            'v2:' + (Number(seconds) * 1000 + Math.floor(Number(micro) / 1000)) + '-0'
+        );
+        expect(await a.acquire(failed)).toBe(0);
+        await b.fail(failed, false, true);
+        await sleep(130);
+        await a.tick();
+        const m = JSON.parse((await redis.get(a.key(event) + ':model'))!) as AdaptiveModel;
+        expect(m.successes).toBe(1);
+        const f = JSON.parse((await redis.get(a.key(failed) + ':model'))!) as AdaptiveModel;
+        expect(f.failures).toBe(1);
     });
     it('excludes overlapping uncorrelated samples and accepts an empty initial watermark', async () => {
         const conv = randomUUID(),

@@ -1,7 +1,7 @@
 import { operate, operatorEmergency } from './operator-policy';
 import type { AdaptiveModel } from './adaptive-policy';
 
-import { tuningFields } from './adaptive-tuning';
+import { tracksReplies, tuningFields } from './adaptive-tuning';
 
 export interface CapacitorSignals {
     now: number;
@@ -10,6 +10,8 @@ export interface CapacitorSignals {
     http: number;
     missing: number;
     latestReplyStarted: number;
+    latestAckStarted?: number;
+    acked?: number;
     confirmed: number;
     fuseFailures?: number;
     trip?: string;
@@ -21,6 +23,7 @@ export interface CapacitorMemory {
     filtered: number;
     guard: Guard | null;
     history: number[];
+    ackOnly?: boolean;
     confirmed: number;
     fuseFailures?: number;
     trip?: string;
@@ -62,15 +65,18 @@ export function advanceCapacitor(model: AdaptiveModel, signal: CapacitorSignals)
     const floor = model.tuning!.minimumRate,
         protection = model.tuning!.emergencyProtectionMs;
     const memory = model.capacitor;
+    const ackOnly = !tracksReplies(tuning);
+    const changed = memory && !!memory.ackOnly !== ackOnly;
+    const completions = ackOnly ? (signal.acked ?? 0) : signal.confirmed;
     const elapsed = Math.max(1000, signal.now - (prior.lastTickAt ?? signal.now));
     const o: Reading = {
         now: signal.now,
         demand: signal.demand,
         waiting: signal.waiting,
-        replies: (Math.max(0, signal.confirmed - (memory?.confirmed ?? 0)) * 1000) / elapsed,
+        replies: (Math.max(0, completions - (changed ? completions : (memory?.confirmed ?? 0))) * 1000) / elapsed,
         httpErrors: Math.max(0, signal.http - (prior.seenHttp ?? 0)),
-        missingTimeouts: Math.max(0, signal.missing - (prior.seenMissing ?? 0)),
-        latestReply: signal.latestReplyStarted,
+        missingTimeouts: ackOnly ? 0 : Math.max(0, signal.missing - (prior.seenMissing ?? 0)),
+        latestReply: ackOnly ? (signal.latestAckStarted ?? 0) : signal.latestReplyStarted,
         confirmedSafeRate: prior.knownSafeRate
     };
     const freshTrip = !!signal.trip && signal.trip !== memory?.trip;
@@ -78,7 +84,7 @@ export function advanceCapacitor(model: AdaptiveModel, signal: CapacitorSignals)
     if (freshTrip) o.httpErrors = Math.max(1, o.httpErrors);
     const prev = {
         operator: prior,
-        history: memory?.history ?? [],
+        history: changed ? [] : (memory?.history ?? []),
         filtered: memory?.filtered ?? prior.rate,
         guard: memory?.guard ?? null
     };
@@ -172,7 +178,7 @@ export function advanceCapacitor(model: AdaptiveModel, signal: CapacitorSignals)
             const replyRate = window.reduce((a, b) => a + b, 0) / window.length;
             const proof = now - g.stepAt >= interval && o.latestReply > g.stepAt && replyRate >= g.limit * 0.25;
             if (proof && target > g.limit && prior.rate >= g.limit - 0.5) {
-                // Every increase still requires a reply sent after the preceding step.
+                // Every increase requires fresh evidence from a send after the preceding step.
                 g.limit = reclaim ? Math.min(g.proven, g.limit + 6) : g.limit + 1;
                 g.stepAt = now;
                 stage = reclaim ? 'Reclaim' : 'Step';
@@ -198,7 +204,7 @@ export function advanceCapacitor(model: AdaptiveModel, signal: CapacitorSignals)
         signal.last &&
         now - signal.last >= 10000 &&
         signal.ack &&
-        signal.reply
+        (ackOnly || signal.reply)
     );
     if (signal.trip && !reset) {
         op.rate = floor;
@@ -213,7 +219,8 @@ export function advanceCapacitor(model: AdaptiveModel, signal: CapacitorSignals)
         filtered,
         guard: g,
         history,
-        confirmed: signal.confirmed,
+        ackOnly,
+        confirmed: completions,
         fuseFailures: signal.fuseFailures ?? 0,
         trip: reset ? undefined : signal.trip
     };

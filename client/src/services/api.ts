@@ -1,5 +1,5 @@
 import { OperationsData } from '@/types/dashboard';
-import type { AdaptiveSettingsView } from '@/components/AdvancedAdaptiveSettings';
+import type { AdaptiveSettingsView, SettingsValues } from '@/components/AdvancedAdaptiveSettings';
 import axios, { AxiosInstance } from 'axios';
 import { OpenBot, OpenBotSecret, WebChatChannel, PaginatedResponse, LoginResponse } from '@/types';
 
@@ -73,7 +73,7 @@ class ApiClient {
   async saveAdaptiveSettings(
       botId: string,
       revision: number,
-      overrides: Record<string, number | boolean | string>,
+      overrides: SettingsValues,
       acknowledged: boolean
   ): Promise<AdaptiveSettingsView> {
       return (
